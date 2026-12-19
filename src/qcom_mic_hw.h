@@ -204,7 +204,6 @@ typedef struct _QCOM_MIC_IO {
 
 typedef struct _QCOM_MIC_CTX {
     QCOM_MIC_IO io;
-    uint8_t  tx_fs; /* LPASS TX decimator rate code */
     uint8_t  initialized;
     uint8_t  streaming;
     uint8_t  wcd_dev_num;     /* SoundWire enumerated device number (1..11) */

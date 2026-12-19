@@ -403,27 +403,26 @@ QCOMAUD_EQ_INLINE int16_t qcomaud_spk_eq_hardclip(int64_t x)
 }
 
 /*
- * Process interleaved 16-bit stereo 48 kHz PCM frames through an active QCOMAUD_SPK_EQ_BLOB
+ * Process interleaved S16 or S24-in-32 stereo 48 kHz PCM frames through an active QCOMAUD_SPK_EQ_BLOB
  * with live hardware volume awareness (vol_fixed_db in 1/65536 dB) for dynamic Equal-Loudness,
  * psychoacoustic Virtual Bass harmonic synthesis, landscape M/S soundstage widening, and
  * smooth envelope-following dynamic limiting.
  * dst and src may be distinct buffers or identical (in-place safe).
  */
-QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
+QCOMAUD_EQ_INLINE void qaud_process_stereo(
     QCOMAUD_SPK_EQ_STATE *st,
     const QCOMAUD_SPK_EQ_BLOB *cfg,
-    int16_t *dst,
-    const int16_t *src,
+    void *dst,
+    const void *src,
     size_t num_frames,
-    int32_t vol_fixed_db)
+    int32_t vol_fixed_db,
+    uint32_t bits)
 {
     if (!dst || !src || num_frames == 0U) return;
     if (!st || !cfg || cfg->mode == QCOMAUD_SPK_EQ_MODE_BYPASS) {
-        if (dst != src) {
-            size_t total_samples = num_frames * 2U;
-            for (size_t i = 0U; i < total_samples; i++) {
-                dst[i] = src[i];
-            }
+        for (size_t i = 0; i < num_frames * 2U; ++i) {
+            if (bits == 24U) ((int32_t *)dst)[i] = ((const int32_t *)src)[i] >> 8;
+            else ((int16_t *)dst)[i] = ((const int16_t *)src)[i];
         }
         return;
     }
@@ -494,8 +493,10 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
         /* Stage 1: Pre-gain + 10-band Parametric EQ (stereo independent) */
         int64_t lr[2];
         for (uint32_t ch = 0U; ch < 2U; ch++) {
-            int64_t s_in = (int64_t)src[f * 2U + ch];
-            int64_t x = (s_in * pre_q15) * 2LL; /* Q16 */
+            size_t i = f * 2U + ch;
+            /* Keep the filter's original full scale, with eight guard bits for Q23. */
+            int64_t x = bits == 24U ? qcomaud_rshift_round((((const int32_t *)src)[i] >> 8) * pre_q15, 7U)
+                                    : ((const int16_t *)src)[i] * pre_q15 * 2LL;
             for (uint32_t k = 0U; k < nstages; k++) {
                 x = qcomaud_biquad_step(&cfg->stages[k], x, &st->z1[ch][k], &st->z2[ch][k]);
             }
@@ -566,8 +567,20 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
         }
 
         for (uint32_t ch = 0U; ch < 2U; ch++) {
-            int64_t s_out = qcomaud_rshift_round(lr[ch], 16U);
-            dst[f * 2U + ch] = use_softclip ? qcomaud_spk_eq_softclip(s_out) : qcomaud_spk_eq_hardclip(s_out);
+            size_t i = f * 2U + ch;
+            if (bits == 24U) {
+                int64_t v = qcomaud_rshift_round(lr[ch], 8U);
+                const int64_t knee = 28672LL * 256, head = 4095LL * 256;
+                if (use_softclip && (v > knee || v < -knee)) {
+                    int64_t d = (v < 0 ? -v : v) - knee;
+                    int64_t y = knee + d * head / (d + head);
+                    v = v < 0 ? -y : y;
+                }
+                ((int32_t *)dst)[i] = (int32_t)(v < -8388608 ? -8388608 : v > 8388607 ? 8388607 : v);
+            } else {
+                int64_t v = qcomaud_rshift_round(lr[ch], 16U);
+                ((int16_t *)dst)[i] = use_softclip ? qcomaud_spk_eq_softclip(v) : qcomaud_spk_eq_hardclip(v);
+            }
         }
     }
 
@@ -580,6 +593,13 @@ QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
 }
 
 /* Backwards-compatible blob entry point (assumes 0 dB reference volume) */
+QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo_vol(
+    QCOMAUD_SPK_EQ_STATE *st, const QCOMAUD_SPK_EQ_BLOB *cfg, int16_t *dst,
+    const int16_t *src, size_t num_frames, int32_t vol_fixed_db)
+{
+    qaud_process_stereo(st, cfg, dst, src, num_frames, vol_fixed_db, 16U);
+}
+
 QCOMAUD_EQ_INLINE void qcomaud_spk_eq_process_blob_s16_stereo(
     QCOMAUD_SPK_EQ_STATE *st,
     const QCOMAUD_SPK_EQ_BLOB *cfg,

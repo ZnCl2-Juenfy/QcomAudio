@@ -7,11 +7,11 @@ English | [中文](README.zh-CN.md)
 
 Qualcomm SM8550 ADSP AudioReach, WCD9380, 6× Cirrus Logic CS35L43 speaker, stereo microphone, DisplayPort audio, and ADSP `battmgr`/QSH bridge driver (`QcomAudio.sys`).
 
-## 2.4.25.0 test build
+## 2.4.26.0 test build
 
-- Stereo S16 capture at 16, 32 or 48 kHz programs both TX decimators and AudioReach with 10 ms slots.
-- Speakers accept 44.1, 48 and 96 kHz. With the supplied untagged profiles, a fixed-point FIR converts the two additional inputs to 48 kHz before EQ and stock Halo protection. Both require all six protected amplifiers.
-- A native clock change requires six separate OEM profiles explicitly tagged for the target rate. This path is unverified. Never relabel the stock coefficients. See `[SPK]` for input and hardware rates. Defaults and DP stay at 48 kHz.
+- Built-in speakers and microphones use 48 kHz stereo. The default remains 16-bit PCM. The additional sample rates and FIR conversion in 2.4.25 have been removed. DisplayPort is unchanged.
+- Optional 24-bit PCM uses a 32-bit container. WaveRT samples are left-aligned and AudioReach uses Q23. Speaker playback uses 32-bit I²S slots at 3.072 MHz and requires all six protected amplifiers to start with their stock 48 kHz profiles. If the hardware rejects the format, select 16-bit PCM.
+- Playback preserves pending wakeups and polls at 1 ms with up to six 2 ms packets on a typical 20 ms ring. Check `[PUMP]` in the driver log for queue drains. Effective microphone resolution and audible results need device testing.
 
 ## Features
 

@@ -2,7 +2,6 @@
  * Host ASan+UBSan unit test for qcom_mic_hw.c (sheng SM8550 WCD9380 + SoundWire TX + TX Macro)
  */
 #include <assert.h>
-#include "../src/qcom_lpass_proto.h"
 #include <stdio.h>
 #include <string.h>
 #include "../src/qcom_mic_hw.h"
@@ -176,17 +175,6 @@ int main(void) {
     assert(hw.wcd_regs[SDW_DPN_CHANNELEN(1U, 0U)] == 0x00U);
     assert(hw.wcd_regs[SDW_DPN_CHANNELEN(2U, 0U)] == 0x00U);
 
-    const unsigned rates[] = {16000, 32000, 48000};
-    const unsigned codes[] = {1, 3, 4};
-    const unsigned slots[] = {640, 1280, 1920};
-    assert(qcomaud_tx_fs(44100) == 0xffffffffU);
-    for (unsigned i=0; i<3; i++) {
-        assert(qcomaud_10ms_bytes(rates[i]) == slots[i]);
-        m.tx_fs = (uint8_t)qcomaud_tx_fs(rates[i]);
-        assert(qcom_mic_hw_start(&m) == 0);
-        for (unsigned d=0; d<2; ++d) assert((hw.tx_regs[CDC_TXn_TX_PATH_CTL(d)/4] & 15) == codes[i]);
-        qcom_mic_hw_stop(&m);
-    }
     qcom_mic_hw_shutdown(&m);
     assert(m.initialized == 0U);
     assert(hw.prm_on[QMIC_PRM_CLK_TX_MCLK] == 0);

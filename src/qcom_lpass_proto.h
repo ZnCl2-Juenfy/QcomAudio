@@ -300,27 +300,34 @@ QCOMAUD_INLINE int qcomaud_pcm_bytes_for_ms(uint32_t rate, uint32_t channels, ui
     return 0;
 }
 
-/* Linux lpass-tx-macro.c, tx_macro_hw_params. Keep SWR at 9.6 MHz. */
-QCOMAUD_INLINE uint32_t qcomaud_tx_fs(uint32_t rate) {
-    switch (rate) {
-    case 16000U: return 1U;
-    case 32000U: return 3U;
-    case 48000U: return 4U;
-    default: return 0xffffffffU;
-    }
+/* WaveRT uses left-aligned valid bits. AudioReach uses signed Q15 or
+ * right-aligned Q23. Both use the same stereo container size per frame. */
+QCOMAUD_INLINE uint32_t qaud_container(uint32_t bits) { return bits == 24U ? 32U : 16U; }
+QCOMAUD_INLINE uint32_t qaud_frame(uint32_t bits) { return qaud_container(bits) / 4U; }
+QCOMAUD_INLINE uint32_t qcomaud_10ms_bytes(uint32_t bits) { return 480U * qaud_frame(bits); }
+QCOMAUD_INLINE int qaud_valid_bits(uint32_t bits) { return bits == 16U || bits == 24U; }
+
+/* CS35L43 reference clock and FS monitor settings at a fixed 48 kHz. */
+typedef struct { uint32_t bclk, pll, monitor; } QAUD_CLOCK;
+QCOMAUD_INLINE QAUD_CLOCK qaud_clock(uint32_t bits) {
+    const QAUD_CLOCK s16 = {1536000U, 0x1bU, 71U | (115U << 12)};
+    const QAUD_CLOCK s24 = {3072000U, 0x21U, 36U | (60U << 12)};
+    return bits == 24U ? s24 : s16;
 }
 
-QCOMAUD_INLINE uint32_t qcomaud_10ms_bytes(uint32_t rate) {
-    return (rate / 100U) * 4U; /* stereo S16 */
-}
-
-QCOMAUD_INLINE int qcomaud_render_rate(uint32_t rate) {
-    return rate == 48000U || rate == 44100U || rate == 96000U;
+/* Leave at least one chunk outside the initial refill burst so a single
+ * poll cannot consume an entire WaveRT ring. Stage slots are 64 B aligned. */
+QCOMAUD_INLINE uint32_t qaud_queue_depth(uint32_t ring, uint32_t stage, uint32_t chunk, uint32_t target) {
+    if (!chunk || ring / chunk < 2U) return 0U;
+    uint32_t limit = ring / chunk - 1U;
+    uint32_t slots = stage / chunk;
+    if (limit > slots) limit = slots;
+    return limit < target ? limit : target;
 }
 
 QCOMAUD_INLINE int qcomaud_capture_fmt_check(uint32_t rate, uint32_t channels, uint32_t bits)
 {
-    if (qcomaud_tx_fs(rate) == 0xffffffffU || bits != QCOMAUD_CAP_BITS) return -1;
+    if (rate != QCOMAUD_CAP_RATE_HZ || !qaud_valid_bits(bits)) return -1;
     if (channels == 0u || channels > QCOMAUD_CAP_MAX_CH) return -1;
     return 0;
 }
