@@ -121,6 +121,7 @@ NTSTATUS QcomAudHwAttachRing(
     ULONG       RingSize,
     ULONG       AllocSize,
     ULONG       NotificationCount,
+    ULONG        Rate,
     ULONG      *OutFifoBytes
 );
 VOID QcomAudHwDetachRing(QCOM_AUD_HW *Hw);
@@ -156,6 +157,7 @@ NTSTATUS QcomAudHwCapAttachRing(
     ULONG        RingSize,
     ULONG        AllocSize,
     ULONG        NotificationCount,
+    ULONG        Rate,
     ULONG       *OutFifoBytes
 );
 VOID     QcomAudHwCapDetachRing(QCOM_AUD_HW *Hw);

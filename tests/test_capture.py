@@ -16,7 +16,7 @@ class CaptureTest(unittest.TestCase):
         self.source = src.read_text(encoding='utf-8')
 
     def test_capture_events(self):
-        self.assertIn('480U /* num_frames_per_buffer', self.source)
+        self.assertIn('rate / 100U /* num_frames_per_buffer', self.source)
         self.assertIn('KeSetEvent(&Hw->CapPumpTickEvent', self.source)
         start = self.source.split('NTSTATUS QcomAudHwCapStartStream(')[1].split('VOID QcomAudHwCapStopStream(')[0]
         self.assertLess(start.index('KeClearEvent(&Hw->CapPumpIdleEvent'), start.index('KeSetEvent(&Hw->CapPumpWakeEvent'))

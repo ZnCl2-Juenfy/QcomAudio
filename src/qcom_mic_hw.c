@@ -37,6 +37,7 @@ void qcom_mic_init_ctx(QCOM_MIC_CTX *m, const QCOM_MIC_IO *io) {
     if (io) m->io = *io;
     m->page1_cache = 0xFFU;
     m->page2_cache = 0xFFU;
+    m->tx_fs = 4U; /* 48 kHz */
     m->gain_db[0]  = 6;   /* +6 dB clean default digital gain */
     m->gain_db[1]  = 6;
     m->muted[0]    = 0;
@@ -513,8 +514,8 @@ int qcom_mic_hw_start(QCOM_MIC_CTX *m) {
     /* Configure DEC0 & DEC1: AMIC (bit 7 = 0), HPF 150Hz (bits [6:5] = 2), NORMAL mode, muted during startup */
     for (uint32_t d = 0; d < 2U; d++) {
         mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CFG0(d), 0xE6U, (2U << 5));
-        /* PCM_RATE = 4 (48 kHz), PGA_MUTE = 1 (bit 4), CLK_EN = 1 (bit 5) */
-        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 5) | (1U << 4) | 4U);
+        /* PCM_RATE per stream, PGA_MUTE = 1 (bit 4), CLK_EN = 1 (bit 5) */
+        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 5) | (1U << 4) | m->tx_fs);
         mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_VOL_CTL(d), qcom_tx_macro_vol_reg(m->gain_db[d]));
     }
 
@@ -534,7 +535,7 @@ int qcom_mic_hw_start(QCOM_MIC_CTX *m) {
 
     for (uint32_t d = 0; d < 2U; d++) {
         uint32_t muteBit = m->muted[d] ? (1U << 4) : 0U;
-        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 5) | muteBit | 4U);
+        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 5) | muteBit | m->tx_fs);
     }
 
     m->streaming = 1U;
@@ -546,7 +547,7 @@ void qcom_mic_hw_stop(QCOM_MIC_CTX *m) {
 
     /* 1. Mute & disable TX Macro DEC0 & DEC1 */
     for (uint32_t d = 0; d < 2U; d++) {
-        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 4) | 4U);
+        mic_wr32(m, QMIC_REG_TX_MACRO, CDC_TXn_TX_PATH_CTL(d), (1U << 4) | m->tx_fs);
         mic_upd32(m, QMIC_REG_TX_MACRO, CDC_TX_INP_MUX_ADC_MUXn_CFG0(d), 0x0FU, 0x00U);
     }
 

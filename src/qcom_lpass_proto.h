@@ -1,7 +1,7 @@
 /*
  * qcom_lpass_proto.h - pure C11 helpers for SHENG (sheng / SM8550) DMIC capture groundwork.
  *
- * NOT included by QcomAudio.sys yet (no behaviour change). Dependency-free: <stdint.h>/<stddef.h> only,
+ * Dependency-free: <stdint.h>/<stddef.h> only,
  * every helper validates its inputs and never shifts/multiplies past 32 bits.
  *
  * Sources of truth (see drivers/shengaudio/AUDIO_CAPTURE_GROUND_TRUTH.md for the full evidence):
@@ -272,7 +272,7 @@ QCOMAUD_INLINE uint32_t qcomaud_codec_dma_ch_mask(uint32_t num_channels)
 /* ---------------------------------------------------------------------------------------------
  * 4. PCM capture format arithmetic for the future PortCls capture pin (WAVEFORMATEX rules)
  * ------------------------------------------------------------------------------------------- */
-#define QCOMAUD_CAP_RATE_HZ   48000u /* = QCOMAUD_SAMPLE_RATE of the playback path; capture rate UNVERIFIED on device */
+#define QCOMAUD_CAP_RATE_HZ   48000u /* default capture rate */
 #define QCOMAUD_CAP_BITS      16u
 #define QCOMAUD_CAP_MAX_CH    4u     /* repo doc: resourcemanager.xml capture backend "1-4 ch" (UNVERIFIED) */
 
@@ -300,10 +300,27 @@ QCOMAUD_INLINE int qcomaud_pcm_bytes_for_ms(uint32_t rate, uint32_t channels, ui
     return 0;
 }
 
-/* The only capture format this groundwork plans for: 48 kHz, 16-bit, 1..4 channels. 0 = accepted. */
+/* Linux lpass-tx-macro.c, tx_macro_hw_params. Keep SWR at 9.6 MHz. */
+QCOMAUD_INLINE uint32_t qcomaud_tx_fs(uint32_t rate) {
+    switch (rate) {
+    case 16000U: return 1U;
+    case 32000U: return 3U;
+    case 48000U: return 4U;
+    default: return 0xffffffffU;
+    }
+}
+
+QCOMAUD_INLINE uint32_t qcomaud_10ms_bytes(uint32_t rate) {
+    return (rate / 100U) * 4U; /* stereo S16 */
+}
+
+QCOMAUD_INLINE int qcomaud_render_rate(uint32_t rate) {
+    return rate == 48000U || rate == 44100U || rate == 96000U;
+}
+
 QCOMAUD_INLINE int qcomaud_capture_fmt_check(uint32_t rate, uint32_t channels, uint32_t bits)
 {
-    if (rate != QCOMAUD_CAP_RATE_HZ || bits != QCOMAUD_CAP_BITS) return -1;
+    if (qcomaud_tx_fs(rate) == 0xffffffffU || bits != QCOMAUD_CAP_BITS) return -1;
     if (channels == 0u || channels > QCOMAUD_CAP_MAX_CH) return -1;
     return 0;
 }
