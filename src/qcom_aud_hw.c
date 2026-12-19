@@ -36,7 +36,7 @@
 #define MIID_CAP_DMA_SRC         0x00006020U
 #define MIID_CAP_RD_SHMEM        0x00006022U
 #define MIID_CAP_PCM_CNV         0x00006023U
-#define QCOMAUD_CAP_STAGE_BYTES  16384U /* four 10 ms stereo S24-in-32 slots below 4 GiB */
+#define QCOMAUD_CAP_STAGE_BYTES  8192U /* 4x 1920B (10ms) slots inside 8KB contiguous <4GB buffer */
 
 extern VOID  QcomSmcCall(ULONGLONG Regs[8]);
 extern ULONG QcomMmioRd32(const volatile VOID *Addr);
@@ -372,7 +372,7 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #endif
 
 #define LOG_CAP 32768U
-#define QCOMAUD_LOG_MAX_BYTES (512ULL * 1024ULL) /* leave room after charger boot logs */
+#define QCOMAUD_LOG_MAX_BYTES (64ULL * 1024ULL)
 static KSPIN_LOCK g_logLock;
 static BOOLEAN    g_logLockInit = FALSE;
 static char       g_logBuf[LOG_CAP];
@@ -957,7 +957,6 @@ struct _QCOM_AUD_HW {
     uint32_t            CapRingSize;
     uint32_t            CapAllocSize;
     uint32_t            CapNotifyCount;
-    uint32_t            CapBits, CapWidth;
     uint32_t            CapPeriodBytes;
     uint8_t            *CapStageVa;
     uint64_t            CapStagePa;
@@ -1000,8 +999,6 @@ struct _QCOM_AUD_HW {
     KSPIN_LOCK          EqLock;
     QCOMAUD_SPK_EQ_BLOB EqCfg;
     QCOMAUD_SPK_EQ_STATE SpkEq;
-    uint32_t PlayBits, PlayWidth;
-    uint32_t HaloBits[6];
     ULONG               UcsiStartDelayMs;
     ULONG               FgInitDelayMs;
     ULONG               ChargeLimitPct;
@@ -3396,10 +3393,7 @@ static BOOLEAN TryGraphOpenCfg(GLINK_CTX *g, uint32_t streamCap, uint32_t devCap
     return ok;
 }
 
-static VOID ArStopAndCloseGraph(GLINK_CTX *g, uint32_t memHandle);
-static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t allocSz, uint32_t *outMemHandle, uint32_t bits) {
-    const uint16_t valid = (uint16_t)bits, width = (uint16_t)qaud_container(bits);
-    *outMemHandle = 0U;
+static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t allocSz, uint32_t *outMemHandle) {
     if (!TryGraphOpenCfg(g, APM_CONTAINER_TYPE_ID_GC, APM_CONTAINER_TYPE_ID_GC, 2U)) {
         QcomAudLogFmt("[AR] GRAPH_OPEN failed\r\n");
         return FALSE;
@@ -3414,7 +3408,7 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
                      APM_CMD_SHARED_MEM_MAP_REGIONS, mp, sizeof(mp), APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) ||
         g->rsp_pay_len < 4U) {
         QcomAudLogFmt("[AR] SHARED_MEM_MAP failed\r\n");
-        goto fail;
+        return FALSE;
     }
     *outMemHandle = Le32(g->rsp_pay);
 
@@ -3427,13 +3421,13 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_HW_EP_MF_CFG);
     k = PutU32(cfg, k, 16U); k = PutU32(cfg, k, 0U);
     k = PutU32(cfg, k, QCOMAUD_SAMPLE_RATE);
-    k = PutU16(cfg, k, valid); k = PutU16(cfg, k, 2U);
+    k = PutU16(cfg, k, 16U); k = PutU16(cfg, k, 2U);
     k = PutU32(cfg, k, 1U); k += 4U;
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_HW_EP_FS_FACTOR);
     k = PutU32(cfg, k, 8U); k = PutU32(cfg, k, 0U);
     k = PutU32(cfg, k, 1U); k += 4U;
     PutU32(cfg, 12U, k - 16U);
-    if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x12U, APM_CMD_SET_CFG, cfg, k, 0U)) goto fail;
+    if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x12U, APM_CMD_SET_CFG, cfg, k, 0U)) return FALSE;
 
     uint8_t pfmt[112]; RtlZeroMemory(pfmt, sizeof(pfmt));
     k = 16U;
@@ -3443,12 +3437,12 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
         k = PutU32(pfmt, k, fmtMiids[i]); k = PutU32(pfmt, k, PARAM_ID_PCM_OUTPUT_FORMAT_CFG);
         k = PutU32(pfmt, k, 32U); k = PutU32(pfmt, k, 0U);
         k = PutU32(pfmt, k, 1U); k = PutU32(pfmt, k, MEDIA_FMT_ID_PCM); k = PutU32(pfmt, k, 20U);
-        k = PutU16(pfmt, k, valid); k = PutU16(pfmt, k, 1U); k = PutU16(pfmt, k, width); k = PutU16(pfmt, k, (uint16_t)(valid - 1U));
+        k = PutU16(pfmt, k, 16U); k = PutU16(pfmt, k, 1U); k = PutU16(pfmt, k, 16U); k = PutU16(pfmt, k, 15U);
         k = PutU16(pfmt, k, 1U);  k = PutU16(pfmt, k, fmtIntlv[i]); k = PutU16(pfmt, k, 0U); k = PutU16(pfmt, k, 2U);
         pfmt[k++] = 1U; pfmt[k++] = 2U; k += 2U;
     }
     PutU32(pfmt, 12U, k - 16U);
-    if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x13U, APM_CMD_SET_CFG, pfmt, k, 0U)) goto fail;
+    if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x13U, APM_CMD_SET_CFG, pfmt, k, 0U)) return FALSE;
 
     uint8_t mf[64]; RtlZeroMemory(mf, sizeof(mf));
     k = 16U;
@@ -3456,12 +3450,12 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     k = PutU32(mf, k, 32U); k = PutU32(mf, k, 0U);
     k = PutU32(mf, k, 1U); k = PutU32(mf, k, MEDIA_FMT_ID_PCM); k = PutU32(mf, k, 20U);
     k = PutU32(mf, k, QCOMAUD_SAMPLE_RATE);
-    k = PutU16(mf, k, valid); k = PutU16(mf, k, 1U); k = PutU16(mf, k, width);
-    k = PutU16(mf, k, (uint16_t)(valid - 1U)); k = PutU16(mf, k, 1U); k = PutU16(mf, k, 2U);
+    k = PutU16(mf, k, 16U); k = PutU16(mf, k, 1U); k = PutU16(mf, k, 16U);
+    k = PutU16(mf, k, 15U); k = PutU16(mf, k, 1U); k = PutU16(mf, k, 2U);
     mf[k++] = 1U; mf[k++] = 2U;
     k = (k + 7U) & ~7U;
     PutU32(mf, 12U, k - 16U);
-    if (!GprSendSync(g, MIID_WR_SHMEM, CLIENT_GPR_PORT, 0x14U, APM_CMD_SET_CFG, mf, k, 0U)) goto fail;
+    if (!GprSendSync(g, MIID_WR_SHMEM, CLIENT_GPR_PORT, 0x14U, APM_CMD_SET_CFG, mf, k, 0U)) return FALSE;
 
     uint8_t gm2[48]; RtlZeroMemory(gm2, sizeof(gm2));
     PutU32(gm2, 12U, 32U);
@@ -3469,13 +3463,9 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     PutU32(gm2, 32U, 2U); PutU32(gm2, 36U, SG_STREAM_ID); PutU32(gm2, 40U, SG_DEV_ID);
     if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x15U, APM_CMD_GRAPH_PREPARE, gm2, 48U, 0U) ||
         !GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x16U, APM_CMD_GRAPH_START, gm2, 48U, 0U)) {
-        goto fail;
+        return FALSE;
     }
     return TRUE;
-fail:
-    ArStopAndCloseGraph(g, *outMemHandle);
-    *outMemHandle = 0U;
-    return FALSE;
 }
 
 static VOID ArStopAndCloseGraph(GLINK_CTX *g, uint32_t memHandle) {
@@ -4046,8 +4036,6 @@ static BOOLEAN CsBootHaloDspOneLocked(volatile uint8_t *se, uint8_t addr7, const
         blkWritten++;
     }
 
-    if (!blkWritten || irc != CIRRUS_FW_END) return FALSE;
-
     /* 5. Configure Halo MPU + MEM_RDY + start core (1:1 cs_dsp_halo_start_core + cs35l43.c bit 7 = 0x80 preserved!) */
     err = CsHaloConfigureMpu(se, addr7);
     err |= CsWriteReg32(se, addr7, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
@@ -4110,8 +4098,6 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
 
     volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
     ULONG upCount = 0;
-    const QAUD_CLOCK clk = qaud_clock(Hw->PlayBits);
-    const BOOLEAN strict = Hw->PlayBits == 24U;
 
     ULONG eqMode = QCOMAUD_SPK_EQ_MODE_ACTIVE;
     ULONG twTrim = QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB;
@@ -4162,12 +4148,6 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
 
             /* Check if Halo DSP is already booted & healthy BEFORE touching PLL (avoid PLL glitch under running DSP) */
             BOOLEAN haloOk = FALSE;
-            if (Hw->HaloBits[idx] && Hw->HaloBits[idx] != Hw->PlayBits) {
-                /* Never retune a running Halo core, even on a warm reopen. */
-                if (err || CsWriteReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, CS35L43_HALO_CORE_WAKE_EN)) continue;
-                Hw->HaloDspActive[idx] = FALSE;
-                Hw->HaloBits[idx] = 0;
-            }
             if (Hw->HaloDspActive[idx] && Hw->HaloStateReg[idx] != 0U) {
                 uint32_t ccm = 0U, hs = 0U;
                 if (CsReadReg32(se, a, CS35L43_DSP1_CCM_CORE_CTRL, &ccm) == 0U &&
@@ -4179,18 +4159,18 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             }
             if (!haloOk) {
                 err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
-                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, clk.pll << 5);
+                err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
                 err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
                 err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x07U, 0U);
                 err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 0U);
                 err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 1U << 4);
                 err |= CsUpdateBits32(se, a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1FU, 0x03U);
-                err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, clk.monitor);
+                err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, 71U | (115U << 12));
             }
-            err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL2, (qaud_container(Hw->PlayBits) << 24) | (qaud_container(Hw->PlayBits) << 16) | (2U << 8));
+            err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL2, (16U << 24) | (16U << 16) | (2U << 8));
             err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL3, 0x03U);
             err |= CsUpdateBits32(se, a, CS35L43_ASP_FRAME_CTRL5, 0x3FU, (ch == 0) ? 0U : 1U);
-            err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, Hw->PlayBits);
+            err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
 
             if (!haloOk) {
@@ -4205,7 +4185,7 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                         cirrus_wmfw_validate(haloSc->WmfwBuf, (size_t)wmfwLen, &haloSc->WmfwSum, NULL, NULL) == CIRRUS_FW_OK) {
                         wmfwLoaded = TRUE;
                     } else {
-                        QcomAudLogFmt("[CS35L43] Official Halo WMFW unavailable\r\n");
+                        QcomAudLogFmt("[CS35L43] Official Halo WMFW unavailable (falling back to ASP bypass 0x08)\r\n");
                     }
                 }
                 if (wmfwLoaded && haloSc) {
@@ -4223,16 +4203,11 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                             haloOk = TRUE;
                         }
                     } else {
-                        QcomAudLogFmt("[CS35L43 %s @0x%02x] Missing/invalid WMDR .bin\r\n", kPrefixes[idx], a);
+                        QcomAudLogFmt("[CS35L43 %s @0x%02x] Missing/invalid WMDR .bin (ASP fallback)\r\n", kPrefixes[idx], a);
                     }
                 }
             }
             Hw->HaloDspActive[idx] = haloOk;
-            Hw->HaloBits[idx] = Hw->PlayBits;
-            if (strict && (!haloOk || !Hw->AudioStateReg[idx] || err)) {
-                Hw->HaloDspActive[idx] = FALSE;
-                continue;
-            }
 
             if (haloOk) {
                 /* 1:1 Linux cs35l43.c + sheng HiFi.conf DSP routing: ASPRX1 + VI/VPMON/VBSTMON -> Halo DSP -> DACPCM1 */
@@ -4243,7 +4218,7 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                 err |= CsWriteReg32(se, a, CS35L43_DSP1RX5_INPUT, CS35L43_INPUT_SRC_VMON);
                 err |= CsWriteReg32(se, a, CS35L43_DSP1RX6_INPUT, CS35L43_INPUT_SRC_VPMON);
                 err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_DSP_TX5);
-            } else if (!strict) {
+            } else {
                 err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
             }
 
@@ -4287,15 +4262,14 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                     (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] - 4U, &clkOk);
                     (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] + 4U, &lastCmd);
                     (void)CsReadReg32(se, a, Hw->AudioStateReg[idx] + 20U, &aErr);
-                    QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] Halo PLAY failed (aSt=%u ccm=0x%x clkOk=%u cmd=0x%x aErr=0x%x) -> protection unavailable\r\n",
+                    QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] Halo PLAY failed (aSt=%u ccm=0x%x clkOk=%u cmd=0x%x aErr=0x%x) -> ASP bypass fallback\r\n",
                                   kPrefixes[idx], ch, a, aSt, ccmV, clkOk, lastCmd, aErr);
                     haloOk = FALSE;
                     Hw->HaloDspActive[idx] = FALSE;
-                    if (!strict) err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
+                    err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, CS35L43_INPUT_SRC_ASPRX1);
                 }
             }
-            if (strict && (!haloOk || err)) continue;
-            if (!strict) err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
+            err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
             QcomAudLogFmt("[CS35L43 %s bus%d @0x%02x] up halo=%u aSt=%u gain=0x%x eq=%u err=0x%x\r\n",
                           kPrefixes[idx], ch, a, haloOk ? 1U : 0U, aSt, ampGainReg, Hw->SpeakerEqMode, err);
             if (err == 0U) upCount++;
@@ -4303,17 +4277,6 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
     }
     if (haloSc) {
         ExFreePoolWithTag(haloSc, QCOM_AUDIO_TAG);
-    }
-    if (strict) {
-        /* Let the failure path mute/disable even partially started amps. */
-        Hw->AmpsPowered = TRUE;
-        if (upCount != 6U) return FALSE;
-        for (int ch = 0; ch < 2; ++ch) {
-            for (uint8_t a = 0x40U; a <= 0x42U; ++a) {
-                if (CsWriteReg32(buses[ch], a, CS35L43_AMP_CTRL,
-                                 ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]))) return FALSE;
-            }
-        }
     }
     if (upCount > 0) Hw->AmpsPowered = TRUE;
     return (upCount > 0);
@@ -4371,29 +4334,26 @@ static VOID SignalNotificationEvents(QCOM_AUD_HW *Hw) {
 }
 
 static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
-    const uint32_t input = Hw->ChunkBytes;
-    const uint32_t frames = input / qaud_host_frame(Hw->PlayWidth);
-    const uint32_t sz = frames * qaud_frame(Hw->PlayBits);
-    const uint32_t stride = (sz + 63U) & ~63U;
+    uint32_t sz = Hw->ChunkBytes;
     if (!Hw->StageVa || sz == 0U || sz > Hw->StageSize) {
         return FALSE;
     }
-    uint32_t numSlots = Hw->StageSize / stride;
-    if (numSlots < Hw->MaxInFlight) {
+    uint32_t numSlots = Hw->StageSize / sz;
+    if (numSlots == 0U) {
         return FALSE;
     }
     uint32_t slot     = Hw->StageSlotIdx % numSlots;
-    uint32_t stageOff = slot * stride;
+    uint32_t stageOff = slot * sz;
     uint8_t *dst      = Hw->StageVa + stageOff;
     uint32_t ringOff  = Hw->NextSubmitOff;
 
     if (Silence) {
         RtlZeroMemory(dst, sz);
     } else {
-        if (!Hw->RingVa || Hw->RingSize < input) {
+        if (!Hw->RingVa || Hw->RingSize == 0U) {
             return FALSE;
         }
-        if (ringOff + input > Hw->RingSize) {
+        if (ringOff + sz > Hw->RingSize) {
             ringOff = 0U;
         }
         /* Copy WaveRT PCM into dedicated ADSP staging slot with live 10-band PixelOS/user speaker EQ */
@@ -4405,12 +4365,13 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
             KeReleaseSpinLock(&Hw->EqLock, irql);
         }
         int32_t liveVolFixedDb = (int32_t)(((int64_t)Hw->VolFixedDb[0] + (int64_t)Hw->VolFixedDb[1]) / 2LL);
-        const uint8_t *src = Hw->RingVa + ringOff;
-        if (Hw->PlayWidth == 24U) {
-            qaud_unpack24((uint32_t *)dst, src, frames * 2U);
-            src = dst;
-        }
-        qaud_process_stereo(&Hw->SpkEq, &eqSnap, dst, src, frames, liveVolFixedDb, Hw->PlayBits);
+        qcomaud_spk_eq_process_blob_s16_stereo_vol(
+            &Hw->SpkEq,
+            &eqSnap,
+            (int16_t *)dst,
+            (const int16_t *)(Hw->RingVa + ringOff),
+            (size_t)(sz / 4U),
+            liveVolFixedDb);
     }
     /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
     QcomCleanCacheRange(dst, sz);
@@ -4441,7 +4402,7 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
     }
     Hw->StageSlotIdx = (slot + 1U) % numSlots;
     if (!Silence) {
-        Hw->NextSubmitOff = (ringOff + input) % Hw->RingSize;
+        Hw->NextSubmitOff = (ringOff + sz) % Hw->RingSize;
     }
     return TRUE;
 }
@@ -4558,10 +4519,11 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
             }
 
             if (Hw->PumpTimer) {
-                /* SynchronizationEvent consumes a pending IRQ on wait. Clearing it
-                 * here would lose a completion arriving after GlinkPollOnce.
-                 * Poll after 1 ms even if an earlier stream received interrupts. */
-                const LONGLONG wait100ns = 10000LL;
+                int ipccActive = (Hw->IpccIrqObj != NULL &&
+                                  InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0) > 0) ? 1 : 0;
+                LONGLONG wait100ns = bm_compute_pump_wait_100ns(
+                    Hw->ChunkBytes, QCOMAUD_1MS_BYTES, inFlight, Hw->MaxInFlight, ipccActive);
+                KeClearEvent(&Hw->PumpTickEvent);
                 (void)ExSetTimer(Hw->PumpTimer, -wait100ns, 0LL, &timerParams);
                 (void)KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
             } else {
@@ -7120,15 +7082,12 @@ NTSTATUS QcomAudHwAttachRing(
     ULONG       RingSize,
     ULONG       AllocSize,
     ULONG       NotificationCount,
-    ULONG        HostWidth,
     ULONG      *OutFifoBytes
 ) {
-    const uint32_t ms = 48U * qaud_host_frame(HostWidth);
-    if (!Hw || !RingVa || !qaud_valid_from_width(HostWidth) || AllocSize < RingSize ||
-        RingSize < 10U * ms || RingSize % (5U * ms)) return STATUS_INVALID_PARAMETER;
+    if (!Hw || !RingVa || RingSize < QCOMAUD_5MS_BYTES || AllocSize < RingSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
     LockMutex(&Hw->CtrlLock);
-    Hw->PlayWidth = HostWidth;
-    Hw->PlayBits = qaud_valid_from_width(HostWidth);
     Hw->RingVa      = (uint8_t *)RingVa;
     Hw->RingPa      = RingPa;
     Hw->DspDmaAddr  = RingPa | AUDIO_SMMU_SID_BITS;
@@ -7136,18 +7095,26 @@ NTSTATUS QcomAudHwAttachRing(
     Hw->AllocSize   = AllocSize;
     Hw->NotifyCount = (NotificationCount >= 1U) ? NotificationCount : 2U;
     Hw->PeriodBytes = RingSize / Hw->NotifyCount;
-    if (Hw->PeriodBytes < 5U * ms) Hw->PeriodBytes = 5U * ms;
-    /* Target 12 ms of ADSP headroom with 2 ms packets. On a 5 ms
-     * notification cadence use 1 ms packets for the smallest rings. */
-    if (!(RingSize % (2U * ms)) && !(Hw->PeriodBytes % (2U * ms))) {
-        Hw->ChunkBytes = 2U * ms;
+    if (Hw->PeriodBytes < QCOMAUD_5MS_BYTES) Hw->PeriodBytes = QCOMAUD_5MS_BYTES;
+
+    /* Prefer 2ms (384B = 2x 1ms AudioReach LOW_LATENCY frames, 64B cacheline-aligned) with 4 in-flight
+     * inside the dedicated 8KB ADSP staging ring (8ms ADSP queue -> 6ms underrun cushion vs 0.5ms high-res timer,
+     * while decoupling ADSP DMA from RingVa so AudioDG gets the full 10-12ms period write headroom). */
+    if ((RingSize % QCOMAUD_2MS_BYTES) == 0U &&
+        (Hw->PeriodBytes % QCOMAUD_2MS_BYTES) == 0U &&
+        RingSize >= 4U * QCOMAUD_2MS_BYTES) {
+        Hw->ChunkBytes  = QCOMAUD_2MS_BYTES;
+        Hw->MaxInFlight = 4U;
+    } else if (RingSize >= 4U * QCOMAUD_10MS_BYTES &&
+               (RingSize % QCOMAUD_10MS_BYTES) == 0U &&
+               (Hw->PeriodBytes % QCOMAUD_10MS_BYTES) == 0U) {
+        Hw->ChunkBytes  = QCOMAUD_10MS_BYTES;
+        Hw->MaxInFlight = 2U;
     } else {
-        Hw->ChunkBytes = RingSize < 20U * ms ? ms : 5U * ms;
+        Hw->ChunkBytes  = QCOMAUD_5MS_BYTES;
+        Hw->MaxInFlight = 2U;
     }
-    const uint32_t frames = Hw->ChunkBytes / qaud_host_frame(HostWidth);
-    Hw->MaxInFlight = qaud_queue_depth(RingSize / qaud_host_frame(HostWidth),
-                                         Hw->StageSize / qaud_frame(Hw->PlayBits), frames,
-                                         Hw->ChunkBytes == ms ? 8U : Hw->ChunkBytes == 2U*ms ? 6U : 3U);
+    /* Hardware DMA burst FIFO latency must stay strictly < minimum period (192B = 1ms) for AUDIOKSE SetBuffer */
     Hw->FifoBytes = QCOMAUD_HW_FIFO_BYTES;
     if (OutFifoBytes) *OutFifoBytes = Hw->FifoBytes;
 
@@ -7222,14 +7189,11 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    const QAUD_CLOCK clk = qaud_clock(Hw->PlayBits);
-    QcomAudLogFmt("[SPK] 48000 Hz valid=%u slot=%u bclk=%u\r\n",
-                  Hw->PlayBits, qaud_container(Hw->PlayBits), clk.bclk);
-    /* 1. PRM Clocks: refcounted LPASS_CORE + playback-owned PRI_MI2S_IBIT.
+    /* 1. PRM Clocks: refcounted LPASS_CORE + playback-owned PRI_MI2S_IBIT (1.536 MHz).
      *    NEVER tear down GLink/ADSP if microphone capture is currently active! */
     BOOLEAN lpassOk = (qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
                                                QaudLpassCoreEnableCb, Hw) != 0);
-    BOOLEAN prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, clk.bclk, TRUE);
+    BOOLEAN prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
     if (!prmOk) {
         if (lpassOk) {
             qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
@@ -7251,7 +7215,7 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
             if (EnsureAdspReadyLocked(Hw)) {
                 lpassOk = (qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
                                                    QaudLpassCoreEnableCb, Hw) != 0);
-                prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, clk.bclk, TRUE);
+                prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
                 if (!prmOk && lpassOk) {
                     qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
                                             QaudLpassCoreDisableCb, Hw);
@@ -7295,7 +7259,7 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
 
     /* 4. AudioReach Graph Open + SHMEM Map (dedicated 8KB staging ring) + Prepare + Start */
     Hw->MemHandle = 0U;
-    if (!ArOpenAndStartGraph(&Hw->Glink, Hw->StageDmaAddr, Hw->StageSize, &Hw->MemHandle, Hw->PlayBits)) {
+    if (!ArOpenAndStartGraph(&Hw->Glink, Hw->StageDmaAddr, Hw->StageSize, &Hw->MemHandle)) {
         QcomAudLogFmt("[HW] ArOpenAndStartGraph failed\r\n");
         qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_PLAYBACK, QaudSmmuDisableCb, Hw);
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
@@ -7309,20 +7273,6 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
 
     /* 5. Power up & unmute 6x CS35L43 smart speaker amps */
     if (!CsPowerUpPair(Hw)) {
-        if (Hw->PlayBits == 24U) {
-            QcomAudLogFmt("[SPK] incomplete Halo protection, aborting playback\r\n");
-            CsPowerDownPair(Hw);
-            ArStopAndCloseGraph(&Hw->Glink, Hw->MemHandle);
-            Hw->MemHandle = 0U;
-            Hw->GraphOpen = FALSE;
-            qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_PLAYBACK, QaudSmmuDisableCb, Hw);
-            (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
-            qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK, QaudLpassCoreDisableCb, Hw);
-            Hw->ClocksOn = FALSE;
-            QcomAudLogFlush();
-            UnlockMutex(&Hw->CtrlLock);
-            return STATUS_IO_DEVICE_ERROR;
-        }
         QcomAudLogFmt("[HW] CsPowerUpPair failed (continuing DMA stream)\r\n");
     }
 
@@ -7367,7 +7317,6 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         Hw->LastDoneQpc = nowQpc;
         KeReleaseSpinLock(&Hw->PosLock, irql);
     }
-    KeClearEvent(&Hw->PumpIdleEvent);
     InterlockedExchange(&Hw->StreamActive, 1);
     KeSetEvent(&Hw->PumpWakeEvent, IO_SOUND_INCREMENT, FALSE);
 
@@ -7481,7 +7430,6 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
 
     ULONGLONG basePlay  = (ULONGLONG)((Hw->CompletedBytes > 0) ? Hw->CompletedBytes : 0);
     LONGLONG  baseQpc   = Hw->LastDoneQpc;
-    ULONG     align = qaud_host_frame(Hw->PlayWidth);
     ULONG     ringSize  = Hw->RingSize;
     ULONG     chunkBytes = Hw->ChunkBytes;
     ULONG     fifoBytes = Hw->FifoBytes;
@@ -7491,10 +7439,10 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
         ULONGLONG subBytes = 0ULL;
         if (nowQpc > baseQpc && Hw->QpcFreq.QuadPart > 0) {
             ULONGLONG dt = (ULONGLONG)(nowQpc - baseQpc);
-            subBytes = (dt * (ULONGLONG)QCOMAUD_SAMPLE_RATE * align) / (ULONGLONG)Hw->QpcFreq.QuadPart;
-            ULONGLONG cap = (chunkBytes > align) ? (ULONGLONG)(chunkBytes - align) : 0ULL;
+            subBytes = (dt * (ULONGLONG)QCOMAUD_AVG_BYTES_PER_SEC) / (ULONGLONG)Hw->QpcFreq.QuadPart;
+            ULONGLONG cap = (chunkBytes > QCOMAUD_BLOCK_ALIGN) ? (ULONGLONG)(chunkBytes - QCOMAUD_BLOCK_ALIGN) : 0ULL;
             if (subBytes > cap) subBytes = cap;
-            subBytes -= subBytes % align;
+            subBytes &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
         }
         playPos = basePlay + subBytes;
         if ((LONGLONG)playPos < Hw->LastReportedPlay) {
@@ -7508,9 +7456,9 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
     /* IMiniportWaveRTStream::GetPosition returns cyclic buffer-relative offsets [0, RingSize) */
     if (ringSize > 0U) {
         ULONGLONG playOff = playPos % (ULONGLONG)ringSize;
-        playOff -= playOff % align;
+        playOff &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
         ULONGLONG writeOff = active ? ((playOff + (ULONGLONG)fifoBytes) % (ULONGLONG)ringSize) : playOff;
-        writeOff -= writeOff % align;
+        writeOff &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
         *OutPlayOffset  = playOff;
         *OutWriteOffset = writeOff;
     } else {
@@ -7808,10 +7756,7 @@ static BOOLEAN TryCapGraphOpen(GLINK_CTX *g) {
     return ok;
 }
 
-static VOID ArStopAndCloseCaptureGraph(GLINK_CTX *g, uint32_t memHandle);
-static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t allocSz, uint32_t *outMemHandle, uint32_t bits) {
-    const uint16_t valid = (uint16_t)bits, width = (uint16_t)qaud_container(bits);
-    *outMemHandle = 0U;
+static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t allocSz, uint32_t *outMemHandle) {
     if (!TryCapGraphOpen(g)) {
         QcomAudLogFmt("[MIC] AR CAPTURE GRAPH_OPEN failed\r\n");
         return FALSE;
@@ -7826,8 +7771,6 @@ static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uin
                      APM_CMD_SHARED_MEM_MAP_REGIONS, mp, sizeof(mp), APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) ||
         g->rsp_pay_len < 4U) {
         QcomAudLogFmt("[MIC] AR CAPTURE SHARED_MEM_MAP failed\r\n");
-        ArStopAndCloseCaptureGraph(g, *outMemHandle);
-        *outMemHandle = 0U;
         return FALSE;
     }
     *outMemHandle = Le32(g->rsp_pay);
@@ -7838,7 +7781,7 @@ static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uin
     k = PutU32(cfg, k, MIID_CAP_DMA_SRC); k = PutU32(cfg, k, PARAM_ID_HW_EP_MF_CFG);
     k = PutU32(cfg, k, 16U); k = PutU32(cfg, k, 0U);
     k = PutU32(cfg, k, QCOMAUD_SAMPLE_RATE);
-    k = PutU16(cfg, k, valid); k = PutU16(cfg, k, 2U);
+    k = PutU16(cfg, k, 16U); k = PutU16(cfg, k, 2U);
     k = PutU32(cfg, k, 1U /* DATA_FORMAT_FIXED_POINT */); k += 4U;
 
     k = PutU32(cfg, k, MIID_CAP_DMA_SRC); k = PutU32(cfg, k, PARAM_ID_HW_EP_FS_FACTOR);
@@ -7858,30 +7801,26 @@ static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uin
     PutU32(cfg, 12U, k - 16U);
     if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x32U, APM_CMD_SET_CFG, cfg, k, 0U)) {
         QcomAudLogFmt("[MIC] AR CODEC_DMA_SOURCE SET_CFG failed\r\n");
-        ArStopAndCloseCaptureGraph(g, *outMemHandle);
-        *outMemHandle = 0U;
         return FALSE;
     }
 
-    /* Configure PCM_CNV output format (stereo interleaved) & RD_SH_MEM_EP cfg */
+    /* Configure PCM_CNV output format (48kHz 16-bit 2ch interleaved) & RD_SH_MEM_EP cfg */
     uint8_t pfmt[96]; RtlZeroMemory(pfmt, sizeof(pfmt));
     k = 16U;
     k = PutU32(pfmt, k, MIID_CAP_PCM_CNV); k = PutU32(pfmt, k, PARAM_ID_PCM_OUTPUT_FORMAT_CFG);
     k = PutU32(pfmt, k, 32U); k = PutU32(pfmt, k, 0U);
     k = PutU32(pfmt, k, 1U); k = PutU32(pfmt, k, MEDIA_FMT_ID_PCM); k = PutU32(pfmt, k, 20U);
-    k = PutU16(pfmt, k, valid); k = PutU16(pfmt, k, 1U); k = PutU16(pfmt, k, width); k = PutU16(pfmt, k, (uint16_t)(valid - 1U));
+    k = PutU16(pfmt, k, 16U); k = PutU16(pfmt, k, 1U); k = PutU16(pfmt, k, 16U); k = PutU16(pfmt, k, 15U);
     k = PutU16(pfmt, k, 1U);  k = PutU16(pfmt, k, 1U /* PCM_INTERLEAVED */); k = PutU16(pfmt, k, 0U); k = PutU16(pfmt, k, 2U);
     pfmt[k++] = 1U; pfmt[k++] = 2U; k += 2U;
 
     k = PutU32(pfmt, k, MIID_CAP_RD_SHMEM); k = PutU32(pfmt, k, AR_PARAM_ID_RD_SH_MEM_CFG);
     k = PutU32(pfmt, k, 8U); k = PutU32(pfmt, k, 0U);
-    k = PutU32(pfmt, k, QCOMAUD_SAMPLE_RATE / 100U /* num_frames_per_buffer = 10ms */);
+    k = PutU32(pfmt, k, 480U /* num_frames_per_buffer = 10ms @ 48kHz */);
     k = PutU32(pfmt, k, 0U /* metadata_control_flags */);
     PutU32(pfmt, 12U, k - 16U);
     if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, CLIENT_GPR_PORT, 0x33U, APM_CMD_SET_CFG, pfmt, k, 0U)) {
         QcomAudLogFmt("[MIC] AR PCM_CNV/RD_SHMEM SET_CFG failed\r\n");
-        ArStopAndCloseCaptureGraph(g, *outMemHandle);
-        *outMemHandle = 0U;
         return FALSE;
     }
 
@@ -7892,8 +7831,6 @@ static BOOLEAN ArOpenAndStartCaptureGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uin
     if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x34U, APM_CMD_GRAPH_PREPARE, gm2, 48U, 0U) ||
         !GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x35U, APM_CMD_GRAPH_START, gm2, 48U, 0U)) {
         QcomAudLogFmt("[MIC] AR CAPTURE PREPARE/START failed\r\n");
-        ArStopAndCloseCaptureGraph(g, *outMemHandle);
-        *outMemHandle = 0U;
         return FALSE;
     }
     return TRUE;
@@ -7952,23 +7889,9 @@ static uint32_t CapRingOffset(uint64_t total, uint32_t ringBytes) {
     return ringBytes ? (uint32_t)(total % ringBytes) : 0U;
 }
 
-static int CapValidPcm(uint32_t off, uint32_t bytes, uint32_t slotBytes, uint32_t bits) {
-    uint32_t frame = qaud_frame(bits);
+static int CapValidPcm(uint32_t off, uint32_t bytes, uint32_t slotBytes) {
     return bytes && off < slotBytes && bytes <= slotBytes - off &&
-           (off % frame) == 0U && (bytes % frame) == 0U;
-}
-
-static void CapCopyPcm(uint8_t *dst, const uint8_t *src, uint32_t frames, uint32_t width) {
-    if (width == 16U) {
-        RtlCopyMemory(dst, src, frames * 4U);
-    } else if (width == 24U) {
-        for (uint32_t i = 0; i < frames * 2U; ++i, src += 4, dst += 3) {
-            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-        }
-    } else {
-        for (uint32_t i = 0; i < frames * 2U; ++i)
-            ((uint32_t *)dst)[i] = ((const uint32_t *)src)[i] << 8;
-    }
+           (off % QCOMAUD_BLOCK_ALIGN) == 0U && (bytes % QCOMAUD_BLOCK_ALIGN) == 0U;
 }
 
 static VOID QcomAudCapPumpThreadProc(PVOID Context) {
@@ -7985,8 +7908,8 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
             continue;
         }
         PVOID waits[2] = { &Hw->CapPumpStopEvent, &Hw->CapPumpTickEvent };
-        C_ASSERT(4U * 2U * QCOMAUD_10MS_BYTES <= QCOMAUD_CAP_STAGE_BYTES);
-        uint32_t slotSz = qcomaud_10ms_bytes(Hw->CapBits);
+        C_ASSERT(4U * QCOMAUD_10MS_BYTES <= QCOMAUD_CAP_STAGE_BYTES);
+        uint32_t slotSz = QCOMAUD_10MS_BYTES; /* 1920 bytes = 10ms @ 48kHz 16-bit stereo */
         uint32_t nSlots = 4U;
         uint32_t tokBase = 0x7000U;
         uint32_t doneOk = 0U, nonZero = 0U;
@@ -8020,7 +7943,7 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
                     continue;
                 }
                 uint32_t slotIdx = stageOff / slotSz;
-                if (!CapValidPcm(dataOff, dataSz, slotSz, Hw->CapBits)) {
+                if (!CapValidPcm(dataOff, dataSz, slotSz)) {
                     invalid++;
                     (void)ArSubmitCapBuffer(Hw, stageOff, slotSz, tokBase + slotIdx);
                     continue;
@@ -8031,11 +7954,10 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
                 /* AllocContig36 maps this buffer MmNonCached. Order DSP reads
                  * after the completion before publishing the WaveRT cursor. */
                 KeMemoryBarrier();
-                const uint8_t *pcm = Hw->CapStageVa + stageOff + dataOff;
-                uint32_t nsamp = dataSz / (Hw->CapBits == 24U ? 4U : 2U);
+                const int16_t *pcm = (const int16_t *)(Hw->CapStageVa + stageOff + dataOff);
+                uint32_t nsamp = dataSz / 2U;
                 for (uint32_t k = 0; k < nsamp; k++) {
-                    int32_t v = Hw->CapBits == 24U ? (int32_t)(((const uint32_t *)pcm)[k] << 8) >> 8
-                                                  : ((const int16_t *)pcm)[k];
+                    int32_t v = (int32_t)pcm[k];
                     int32_t av = (v < 0) ? -v : v;
                     if (av > 0) nonZero++;
                     if (av > peakAbs) peakAbs = av;
@@ -8045,21 +7967,20 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
                 if (Hw->CapRingVa && Hw->CapRingSize > 0U) {
                     uint64_t wpos = (uint64_t)Hw->CapWriteBytes;
                     uint32_t ringOff = CapRingOffset(wpos, Hw->CapRingSize);
-                    const uint32_t srcFrame = qaud_frame(Hw->CapBits);
-                    const uint32_t dstFrame = qaud_host_frame(Hw->CapWidth);
-                    const uint32_t frames = dataSz / srcFrame;
-                    const uint32_t written = frames * dstFrame;
-                    uint32_t first = (Hw->CapRingSize - ringOff) / dstFrame;
-                    if (first > frames) first = frames;
-                    CapCopyPcm(Hw->CapRingVa + ringOff, pcm, first, Hw->CapWidth);
-                    if (frames > first) CapCopyPcm(Hw->CapRingVa, pcm + first * srcFrame, frames - first, Hw->CapWidth);
+                    uint32_t first = Hw->CapRingSize - ringOff;
+                    if (first >= dataSz) {
+                        RtlCopyMemory(Hw->CapRingVa + ringOff, Hw->CapStageVa + stageOff + dataOff, dataSz);
+                    } else {
+                        RtlCopyMemory(Hw->CapRingVa + ringOff, Hw->CapStageVa + stageOff + dataOff, first);
+                        RtlCopyMemory(Hw->CapRingVa, Hw->CapStageVa + stageOff + dataOff + first, dataSz - first);
+                    }
                     KIRQL irql;
                     KeAcquireSpinLock(&Hw->CapPosLock, &irql);
-                    Hw->CapWriteBytes += (LONG64)written;
+                    Hw->CapWriteBytes += (LONG64)dataSz;
                     Hw->CapLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                     KeReleaseSpinLock(&Hw->CapPosLock, irql);
 
-                    if (wpos / period != (wpos + written) / period) {
+                    if (wpos / period != (wpos + dataSz) / period) {
                         SignalCapNotifyEvents(Hw);
                     }
                 }
@@ -8091,14 +8012,10 @@ NTSTATUS QcomAudHwCapAttachRing(
     ULONG        RingSize,
     ULONG        AllocSize,
     ULONG        NotificationCount,
-    ULONG        HostWidth,
     ULONG       *OutFifoBytes
 ) {
-    if (!Hw || !RingVa || !qaud_valid_from_width(HostWidth) || AllocSize < RingSize ||
-        RingSize < 960U * qaud_host_frame(HostWidth) || (RingSize % qaud_host_frame(HostWidth))) return STATUS_INVALID_PARAMETER;
+    if (!Hw || !RingVa || RingSize == 0U) return STATUS_INVALID_PARAMETER;
     LockMutex(&Hw->CtrlLock);
-    Hw->CapWidth = HostWidth;
-    Hw->CapBits = qaud_valid_from_width(HostWidth);
     Hw->CapRingVa      = (uint8_t *)RingVa;
     Hw->CapRingPa      = RingPa;
     KIRQL irql;
@@ -8109,7 +8026,7 @@ NTSTATUS QcomAudHwCapAttachRing(
     Hw->CapAllocSize   = AllocSize;
     Hw->CapNotifyCount = (NotificationCount > 0U) ? NotificationCount : 2U;
     Hw->CapPeriodBytes = RingSize / Hw->CapNotifyCount;
-    if (Hw->CapPeriodBytes < 480U * qaud_host_frame(HostWidth)) Hw->CapPeriodBytes = 480U * qaud_host_frame(HostWidth);
+    if (Hw->CapPeriodBytes < QCOMAUD_10MS_BYTES) Hw->CapPeriodBytes = QCOMAUD_10MS_BYTES;
     UnlockMutex(&Hw->CtrlLock);
     if (OutFifoBytes) *OutFifoBytes = QCOMAUD_HW_FIFO_BYTES;
 #if QCOMAUD_VERBOSE_LOG
@@ -8136,8 +8053,8 @@ VOID QcomAudHwCapDetachRing(QCOM_AUD_HW *Hw) {
 NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
     if (!Hw) return STATUS_INVALID_PARAMETER;
     if (!Hw->CapPumpThreadObj || !Hw->CapStageVa || !Hw->CapStageDmaAddr ||
-        Hw->CapStageSize < 4U * qcomaud_10ms_bytes(Hw->CapBits) || !Hw->CapRingVa ||
-        Hw->CapRingSize < 480U * qaud_host_frame(Hw->CapWidth)) return STATUS_DEVICE_NOT_READY;
+        Hw->CapStageSize < 4U * QCOMAUD_10MS_BYTES || !Hw->CapRingVa ||
+        Hw->CapRingSize < QCOMAUD_10MS_BYTES) return STATUS_DEVICE_NOT_READY;
     if (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0)) return STATUS_SUCCESS;
 
     LockMutex(&Hw->CtrlLock);
@@ -8166,8 +8083,6 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
         QcomAudLogFlush();
         return STATUS_IO_DEVICE_ERROR;
     }
-
-    QcomAudLogFmt("[MIC] 48000 Hz valid=%u slotBytes=%u\r\n", Hw->CapBits, qcomaud_10ms_bytes(Hw->CapBits));
     int mrc = qcom_mic_hw_start(&Hw->Mic);
     if (mrc != 0 || QCOMAUD_VERBOSE_LOG) {
         QcomAudLogFmt("[MIC] qcom_mic_hw_start rc=%d swrm=0x%08x wcd_dev=%u efuse=0x%02x bank=%u "
@@ -8198,7 +8113,7 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
     Hw->Glink.rd_done_err_cnt = 0U;
     GlinkLockRelease(&Hw->Glink);
 
-    if (!ArOpenAndStartCaptureGraph(&Hw->Glink, Hw->CapStageDmaAddr, Hw->CapStageSize, &Hw->CapMemHandle, Hw->CapBits)) {
+    if (!ArOpenAndStartCaptureGraph(&Hw->Glink, Hw->CapStageDmaAddr, Hw->CapStageSize, &Hw->CapMemHandle)) {
         qcom_mic_hw_stop(&Hw->Mic);
         qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreDisableCb, Hw);
         qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);

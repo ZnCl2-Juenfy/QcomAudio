@@ -95,37 +95,6 @@ static LONG             g_MiscLogCnt    = 0;
 /* ============================================================================
  * WaveRT Stream (IMiniportWaveRTStreamNotification)
  * ========================================================================== */
-static NTSTATUS SetPcmWidth(PKSDATAFORMAT fmt, bool allocated, ULONG *width) {
-    if (!fmt || fmt->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_INVALID_PARAMETER;
-    const WAVEFORMATEX *wf = &((const KSDATAFORMAT_WAVEFORMATEX *)fmt)->WaveFormatEx;
-    if (!IsEqualGUIDAligned(fmt->MajorFormat, g_GuidFmtAudio) ||
-        !IsEqualGUIDAligned(fmt->SubFormat, g_GuidSubPcm) ||
-        !IsEqualGUIDAligned(fmt->Specifier, g_GuidSpecWfx) ||
-        wf->nSamplesPerSec != QCOMAUD_SAMPLE_RATE || wf->nChannels != QCOMAUD_CHANNELS ||
-        !qaud_valid_from_width(wf->wBitsPerSample) ||
-        wf->nBlockAlign != wf->wBitsPerSample / 4U ||
-        wf->nAvgBytesPerSec != wf->nSamplesPerSec * wf->nBlockAlign) return STATUS_NO_MATCH;
-    const ULONG valid = qaud_valid_from_width(wf->wBitsPerSample);
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-        if (wf->cbSize != 22U || fmt->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE)) return STATUS_NO_MATCH;
-        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)wf;
-        if (!IsEqualGUIDAligned(ext->SubFormat, g_GuidSubPcm) ||
-            (ext->dwChannelMask && ext->dwChannelMask != KSAUDIO_SPEAKER_STEREO) ||
-            ext->Samples.wValidBitsPerSample != valid) return STATUS_NO_MATCH;
-    } else if (wf->wFormatTag != WAVE_FORMAT_PCM || wf->wBitsPerSample != valid) return STATUS_NO_MATCH;
-    if (allocated && *width != wf->wBitsPerSample) return STATUS_INVALID_DEVICE_STATE;
-    *width = wf->wBitsPerSample;
-    return STATUS_SUCCESS;
-}
-
-static ULONG MatchedWidth(PKSDATARANGE match) {
-    if (!match || match->FormatSize < sizeof(KSDATARANGE_AUDIO)) return 0;
-    const KSDATARANGE_AUDIO *r = (const KSDATARANGE_AUDIO *)match;
-    if (r->MinimumSampleFrequency != QCOMAUD_SAMPLE_RATE || r->MaximumSampleFrequency != QCOMAUD_SAMPLE_RATE ||
-        r->MinimumBitsPerSample != r->MaximumBitsPerSample) return 0;
-    return qaud_valid_from_width(r->MinimumBitsPerSample) ? r->MinimumBitsPerSample : 0U;
-}
-
 class CSHENGWaveRTStream : public CUnknownBase<CSHENGWaveRTStream, IMiniportWaveRTStreamNotification> {
 private:
     QCOM_AUD_HW        *m_Hw;
@@ -136,14 +105,13 @@ private:
     ULONG              m_BufferSize;
     ULONG              m_AllocSize;
     ULONG              m_FifoBytes;
-    ULONG              m_Width;
     KSSTATE            m_State;
 
 public:
     CSHENGWaveRTStream(QCOM_AUD_HW *hw, PPORTWAVERTSTREAM portStream)
         : m_Hw(hw), m_PortStream(portStream), m_BufferMdl(NULL), m_BufferVa(NULL),
           m_BufferPa(0), m_BufferSize(0), m_AllocSize(0), m_FifoBytes(QCOMAUD_HW_FIFO_BYTES),
-          m_Width(16U), m_State(KSSTATE_STOP) {
+          m_State(KSSTATE_STOP) {
         if (m_PortStream) m_PortStream->AddRef();
     }
 
@@ -208,13 +176,13 @@ public:
         ULONG nCount = (NotificationCount >= 1U) ? NotificationCount : 2U;
         if (nCount > 8U) nCount = 8U;
 
-        ULONG ten = (480U * qaud_host_frame(m_Width));
-        ULONG gran = nCount * (ten / 2U);
-        ULONG minimum = ten;
-        ULONG sz = RequestedSize < minimum ? minimum : RequestedSize;
-        if (sz > 32U * ten) sz = 32U * ten;
+        /* Align ActualSize to a multiple of (nCount * 5ms = nCount * 960B), minimum 1920B (10ms), max 61440B */
+        ULONG gran = nCount * QCOMAUD_5MS_BYTES;
+        ULONG sz   = RequestedSize;
+        if (sz < 2U * QCOMAUD_5MS_BYTES) sz = 2U * QCOMAUD_5MS_BYTES;
         sz = ((sz + gran - 1U) / gran) * gran;
-        if (sz > 32U * ten) sz = (32U * ten / gran) * gran;
+        if (sz > 32U * QCOMAUD_10MS_BYTES) sz = (32U * QCOMAUD_10MS_BYTES / gran) * gran;
+        if (sz < gran) sz = gran;
 
         ULONG allocSz = (sz + 0xFFFU) & ~0xFFFU;
         PHYSICAL_ADDRESS lo, hi;
@@ -253,7 +221,7 @@ public:
         m_BufferSize = sz;
         m_AllocSize  = allocSz;
 
-        NTSTATUS st = QcomAudHwAttachRing(m_Hw, va, basePa, sz, allocSz, nCount, m_Width, &m_FifoBytes);
+        NTSTATUS st = QcomAudHwAttachRing(m_Hw, va, basePa, sz, allocSz, nCount, &m_FifoBytes);
         if (!NT_SUCCESS(st)) {
             CleanupBuffer();
             return st;
@@ -278,7 +246,16 @@ public:
 };
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::SetFormat(_In_ PKSDATAFORMAT DataFormat) {
-    return SetPcmWidth(DataFormat, m_BufferMdl != NULL, &m_Width);
+    if (!DataFormat || DataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const WAVEFORMATEX *wfx = &((const KSDATAFORMAT_WAVEFORMATEX *)DataFormat)->WaveFormatEx;
+    if (wfx->nChannels != QCOMAUD_CHANNELS ||
+        wfx->nSamplesPerSec != QCOMAUD_SAMPLE_RATE ||
+        wfx->wBitsPerSample != QCOMAUD_BITS_PER_SAMPLE) {
+        return STATUS_NO_MATCH;
+    }
+    return STATUS_SUCCESS;
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::SetState(_In_ KSSTATE State) {
@@ -412,15 +389,25 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::UnregisterNotificationEvent(_In_ PKE
 /* ============================================================================
  * WaveRT Miniport Descriptor & Implementation (IMiniportWaveRT)
  * ========================================================================== */
-#define STEREO_PCM_RANGE(width) { \
-    { sizeof(KSDATARANGE_AUDIO), 0, 0, 0, { STATIC_KSDATAFORMAT_TYPE_AUDIO }, \
-      { STATIC_KSDATAFORMAT_SUBTYPE_PCM }, { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX } }, \
-    QCOMAUD_CHANNELS, width, width, QCOMAUD_SAMPLE_RATE, QCOMAUD_SAMPLE_RATE }
-static KSDATARANGE_AUDIO g_S16 = STEREO_PCM_RANGE(16U);
-static KSDATARANGE_AUDIO g_S24Packed = STEREO_PCM_RANGE(24U);
-static KSDATARANGE_AUDIO g_S24In32 = STEREO_PCM_RANGE(32U);
+static KSDATARANGE_AUDIO g_WavePinDataRangePcm = {
+    {
+        sizeof(KSDATARANGE_AUDIO),
+        0,
+        0,
+        0,
+        { STATIC_KSDATAFORMAT_TYPE_AUDIO },
+        { STATIC_KSDATAFORMAT_SUBTYPE_PCM },
+        { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX }
+    },
+    QCOMAUD_CHANNELS,         /* MaximumChannels */
+    QCOMAUD_BITS_PER_SAMPLE,  /* MinimumBitsPerSample */
+    QCOMAUD_BITS_PER_SAMPLE,  /* MaximumBitsPerSample */
+    QCOMAUD_SAMPLE_RATE,      /* MinimumSampleFrequency */
+    QCOMAUD_SAMPLE_RATE       /* MaximumSampleFrequency */
+};
+
 static PKSDATARANGE g_WaveHostPinRanges[] = {
-    (PKSDATARANGE)&g_S16, (PKSDATARANGE)&g_S24In32, (PKSDATARANGE)&g_S24Packed
+    (PKSDATARANGE)&g_WavePinDataRangePcm
 };
 
 static KSDATARANGE g_AnalogBridgeRange = {
@@ -485,68 +472,9 @@ static const GUID g_WaveCategories[] = {
     { STATIC_KSCATEGORY_REALTIME }
 };
 
-/* Windows Audio probes concrete formats on the filter before opening a pin.
- * Share the stream validator, without allocating a ring or starting hardware. */
-static const GUID g_PinProperties = { STATIC_KSPROPSETID_Pin };
-static NTSTATUS ProposePcm(PPCPROPERTY_REQUEST req, ULONG hostPin) {
-    if (!req->Instance || req->InstanceSize < sizeof(KSP_PIN) - sizeof(KSPROPERTY))
-        return STATUS_INVALID_PARAMETER;
-    ULONG pin;
-    RtlCopyMemory(&pin, req->Instance, sizeof(pin));
-    if (pin != hostPin) return STATUS_NOT_SUPPORTED;
-    if (req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
-        const ULONG flags = KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
-        if (!req->ValueSize) {
-            req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        if (!req->Value || req->ValueSize < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
-        if (req->ValueSize >= sizeof(KSPROPERTY_DESCRIPTION)) {
-            KSPROPERTY_DESCRIPTION desc = {};
-            desc.AccessFlags = flags;
-            desc.DescriptionSize = sizeof(desc);
-            desc.PropTypeSet.Set = g_GuidPropTypeGen;
-            desc.PropTypeSet.Id = VT_ILLEGAL;
-            RtlCopyMemory(req->Value, &desc, sizeof(desc));
-            req->ValueSize = sizeof(desc);
-        } else {
-            RtlCopyMemory(req->Value, &flags, sizeof(flags));
-            req->ValueSize = sizeof(flags);
-        }
-        return STATUS_SUCCESS;
-    }
-    if (!(req->Verb & KSPROPERTY_TYPE_SET)) return STATUS_INVALID_DEVICE_REQUEST;
-    if (!req->ValueSize) {
-        req->ValueSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
-        return STATUS_BUFFER_OVERFLOW;
-    }
-    if (!req->Value || req->ValueSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_BUFFER_TOO_SMALL;
-    KSDATAFORMAT_WAVEFORMATEXTENSIBLE fmt = {};
-    RtlCopyMemory(&fmt, req->Value, req->ValueSize < sizeof(fmt) ? req->ValueSize : sizeof(fmt));
-    if (fmt.DataFormat.FormatSize > req->ValueSize) return STATUS_INVALID_PARAMETER;
-    ULONG width = 0;
-    return SetPcmWidth(&fmt.DataFormat, false, &width);
-}
-static NTSTATUS ProposeSpeaker(PPCPROPERTY_REQUEST req) { return ProposePcm(req, 0U); }
-static NTSTATUS ProposeMic(PPCPROPERTY_REQUEST req) { return ProposePcm(req, 1U); }
-static const PCPROPERTY_ITEM g_SpeakerProps[] = {
-    { &g_PinProperties, KSPROPERTY_PIN_PROPOSEDATAFORMAT,
-      PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, ProposeSpeaker }
-};
-static const PCPROPERTY_ITEM g_MicProps[] = {
-    { &g_PinProperties, KSPROPERTY_PIN_PROPOSEDATAFORMAT,
-      PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, ProposeMic }
-};
-static const PCAUTOMATION_TABLE g_SpeakerAuto = {
-    sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_SpeakerProps), g_SpeakerProps, 0, 0, NULL, 0, 0, NULL, 0
-};
-static const PCAUTOMATION_TABLE g_MicAuto = {
-    sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_MicProps), g_MicProps, 0, 0, NULL, 0, 0, NULL, 0
-};
-
 static PCFILTER_DESCRIPTOR g_WaveFilterDesc = {
     0,
-    &g_SpeakerAuto,
+    NULL,
     sizeof(PCPIN_DESCRIPTOR),
     RTL_NUMBER_OF(g_WavePins),
     g_WavePins,
@@ -605,10 +533,7 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::DataRangeIntersection(
     _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID ResultantFormat,
     _Out_ PULONG       ResultantFormatLength
 ) {
-    const USHORT width = (USHORT)MatchedWidth(MatchingDataRange);
-    if (!width) return STATUS_NO_MATCH;
-    const ULONG rate = QCOMAUD_SAMPLE_RATE;
-    const USHORT bits = (USHORT)qaud_valid_from_width(width), align = (USHORT)qaud_host_frame(width);
+    UNREFERENCED_PARAMETER(MatchingDataRange);
     if (!DataRange || !ResultantFormatLength || PinId != 0U) {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -622,8 +547,8 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::DataRangeIntersection(
 
     const KSDATARANGE_AUDIO *ar = (const KSDATARANGE_AUDIO *)DataRange;
     if (ar->MaximumChannels < QCOMAUD_CHANNELS ||
-        ar->MinimumBitsPerSample > width || ar->MaximumBitsPerSample < width ||
-        ar->MinimumSampleFrequency > rate   || ar->MaximumSampleFrequency < rate) {
+        ar->MinimumBitsPerSample > QCOMAUD_BITS_PER_SAMPLE || ar->MaximumBitsPerSample < QCOMAUD_BITS_PER_SAMPLE ||
+        ar->MinimumSampleFrequency > QCOMAUD_SAMPLE_RATE   || ar->MaximumSampleFrequency < QCOMAUD_SAMPLE_RATE) {
         return STATUS_NO_MATCH;
     }
 
@@ -651,15 +576,15 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::DataRangeIntersection(
     out->DataFormat.MajorFormat                 = g_GuidFmtAudio;
     out->DataFormat.SubFormat                   = g_GuidSubPcm;
     out->DataFormat.Specifier                   = g_GuidSpecWfx;
-    out->DataFormat.SampleSize                  = align;
+    out->DataFormat.SampleSize                  = QCOMAUD_BLOCK_ALIGN;
     out->WaveFormatExt.Format.wFormatTag        = WAVE_FORMAT_EXTENSIBLE;
     out->WaveFormatExt.Format.nChannels         = QCOMAUD_CHANNELS;
-    out->WaveFormatExt.Format.nSamplesPerSec    = rate;
-    out->WaveFormatExt.Format.wBitsPerSample    = width;
-    out->WaveFormatExt.Format.nBlockAlign       = align;
-    out->WaveFormatExt.Format.nAvgBytesPerSec   = rate * align;
+    out->WaveFormatExt.Format.nSamplesPerSec    = QCOMAUD_SAMPLE_RATE;
+    out->WaveFormatExt.Format.wBitsPerSample    = QCOMAUD_BITS_PER_SAMPLE;
+    out->WaveFormatExt.Format.nBlockAlign       = QCOMAUD_BLOCK_ALIGN;
+    out->WaveFormatExt.Format.nAvgBytesPerSec   = QCOMAUD_AVG_BYTES_PER_SEC;
     out->WaveFormatExt.Format.cbSize            = 22U;
-    out->WaveFormatExt.Samples.wValidBitsPerSample = (USHORT)bits;
+    out->WaveFormatExt.Samples.wValidBitsPerSample = QCOMAUD_BITS_PER_SAMPLE;
     out->WaveFormatExt.dwChannelMask            = KSAUDIO_SPEAKER_STEREO;
     out->WaveFormatExt.SubFormat                = g_GuidSubPcm;
     return STATUS_SUCCESS;
@@ -1905,7 +1830,6 @@ private:
     ULONG              m_BufferSize;
     ULONG              m_AllocSize;
     ULONG              m_FifoBytes;
-    ULONG              m_Width;
     KSSTATE            m_State;
 
     VOID CleanupBuffer() {
@@ -1929,9 +1853,9 @@ private:
         }
         CleanupBuffer();
 
-        ULONG align = qaud_host_frame(m_Width);
-        ULONG ringSz = RequestedSize > 256U * 1024U ? 256U * 1024U / align * align : (RequestedSize + align - 1U) / align * align;
-        if (ringSz < (480U * qaud_host_frame(m_Width)) * 2U) ringSz = (480U * qaud_host_frame(m_Width)) * 2U;
+        ULONG ringSz = (RequestedSize + QCOMAUD_BLOCK_ALIGN - 1U) & ~(QCOMAUD_BLOCK_ALIGN - 1U);
+        if (ringSz < QCOMAUD_10MS_BYTES * 2U) ringSz = QCOMAUD_10MS_BYTES * 2U;
+        if (ringSz > 256U * 1024U) ringSz = 256U * 1024U;
         ULONG allocSz = (ringSz + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U);
 
         PHYSICAL_ADDRESS lo, hi;
@@ -1952,7 +1876,7 @@ private:
         m_BufferSize = ringSz;
         m_AllocSize  = allocSz;
 
-        NTSTATUS st = QcomAudHwCapAttachRing(m_Hw, va, m_BufferPa, ringSz, allocSz, NotificationCount, m_Width, &m_FifoBytes);
+        NTSTATUS st = QcomAudHwCapAttachRing(m_Hw, va, m_BufferPa, ringSz, allocSz, NotificationCount, &m_FifoBytes);
         if (!NT_SUCCESS(st)) {
             CleanupBuffer();
             return st;
@@ -1968,7 +1892,7 @@ public:
     CMicWaveRTStream(QCOM_AUD_HW *hw, PPORTWAVERTSTREAM ps)
         : m_Hw(hw), m_PortStream(ps), m_BufferMdl(NULL), m_BufferVa(NULL),
           m_BufferPa(0), m_BufferSize(0), m_AllocSize(0), m_FifoBytes(QCOMAUD_HW_FIFO_BYTES),
-          m_Width(16U), m_State(KSSTATE_STOP) {
+          m_State(KSSTATE_STOP) {
         if (m_PortStream) m_PortStream->AddRef();
     }
     ~CMicWaveRTStream() {
@@ -1982,7 +1906,14 @@ public:
     }
 
     STDMETHODIMP_(NTSTATUS) SetFormat(_In_ PKSDATAFORMAT DataFormat) {
-        return SetPcmWidth(DataFormat, m_BufferMdl != NULL, &m_Width);
+        if (!DataFormat) return STATUS_INVALID_PARAMETER;
+        if (DataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_INVALID_PARAMETER;
+        const WAVEFORMATEX *wf = &((const KSDATAFORMAT_WAVEFORMATEX *)DataFormat)->WaveFormatEx;
+        if (wf->nChannels != QCOMAUD_CHANNELS || wf->nSamplesPerSec != QCOMAUD_SAMPLE_RATE ||
+            wf->wBitsPerSample != QCOMAUD_BITS_PER_SAMPLE) {
+            return STATUS_NO_MATCH;
+        }
+        return STATUS_SUCCESS;
     }
 
     STDMETHODIMP_(NTSTATUS) SetState(_In_ KSSTATE State) {
@@ -2072,7 +2003,7 @@ static const PCPIN_DESCRIPTOR g_MicWavePins[] = {
             &g_GuidCatAudio, NULL, 0
         }
     },
-    /* Pin 1: WaveRT Host Capture Out (48 kHz stereo S16, S24-in-32 or packed S24) */
+    /* Pin 1: WaveRT Host Capture Out (48kHz 16-bit 2ch Stereo PCM) */
     {
         1, 1, 0, NULL,
         {
@@ -2100,7 +2031,7 @@ static const GUID g_MicWaveCategories[] = {
 };
 
 static PCFILTER_DESCRIPTOR g_MicWaveFilterDesc = {
-    0, &g_MicAuto,
+    0, NULL,
     sizeof(PCPIN_DESCRIPTOR), RTL_NUMBER_OF(g_MicWavePins), g_MicWavePins,
     sizeof(PCNODE_DESCRIPTOR), RTL_NUMBER_OF(g_MicWaveNodes), g_MicWaveNodes,
     RTL_NUMBER_OF(g_MicWaveConnections), g_MicWaveConnections,
@@ -2144,10 +2075,7 @@ public:
         _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID ResultantFormat,
         _Out_ PULONG ResultantFormatLength
     ) {
-        const USHORT width = (USHORT)MatchedWidth(MatchingDataRange);
-        if (!width) return STATUS_NO_MATCH;
-        const ULONG rate = QCOMAUD_SAMPLE_RATE;
-        const USHORT bits = (USHORT)qaud_valid_from_width(width), align = (USHORT)qaud_host_frame(width);
+        UNREFERENCED_PARAMETER(MatchingDataRange);
         if (!DataRange || !ResultantFormatLength || PinId != 1U) return STATUS_NOT_IMPLEMENTED;
         if ((!IsEqualGUIDAligned(DataRange->MajorFormat, g_GuidFmtAudio) &&
              !IsEqualGUIDAligned(DataRange->MajorFormat, g_GuidWildcard)) ||
@@ -2158,10 +2086,10 @@ public:
         }
         const KSDATARANGE_AUDIO *ar = (const KSDATARANGE_AUDIO *)DataRange;
         if (ar->MaximumChannels < QCOMAUD_CHANNELS ||
-            ar->MinimumBitsPerSample > width ||
-            ar->MaximumBitsPerSample < width ||
-            ar->MinimumSampleFrequency > rate ||
-            ar->MaximumSampleFrequency < rate) {
+            ar->MinimumBitsPerSample > QCOMAUD_BITS_PER_SAMPLE ||
+            ar->MaximumBitsPerSample < QCOMAUD_BITS_PER_SAMPLE ||
+            ar->MinimumSampleFrequency > QCOMAUD_SAMPLE_RATE ||
+            ar->MaximumSampleFrequency < QCOMAUD_SAMPLE_RATE) {
             return STATUS_NO_MATCH;
         }
         const ULONG needSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
@@ -2174,15 +2102,15 @@ public:
         out->DataFormat.MajorFormat                    = g_GuidFmtAudio;
         out->DataFormat.SubFormat                      = g_GuidSubPcm;
         out->DataFormat.Specifier                      = g_GuidSpecWfx;
-        out->DataFormat.SampleSize                     = align;
+        out->DataFormat.SampleSize                     = QCOMAUD_BLOCK_ALIGN;
         out->WaveFormatExt.Format.wFormatTag           = WAVE_FORMAT_EXTENSIBLE;
         out->WaveFormatExt.Format.nChannels            = QCOMAUD_CHANNELS;
-        out->WaveFormatExt.Format.nSamplesPerSec       = rate;
-        out->WaveFormatExt.Format.wBitsPerSample       = width;
-        out->WaveFormatExt.Format.nBlockAlign          = align;
-        out->WaveFormatExt.Format.nAvgBytesPerSec      = rate * align;
+        out->WaveFormatExt.Format.nSamplesPerSec       = QCOMAUD_SAMPLE_RATE;
+        out->WaveFormatExt.Format.wBitsPerSample       = QCOMAUD_BITS_PER_SAMPLE;
+        out->WaveFormatExt.Format.nBlockAlign          = QCOMAUD_BLOCK_ALIGN;
+        out->WaveFormatExt.Format.nAvgBytesPerSec      = QCOMAUD_AVG_BYTES_PER_SEC;
         out->WaveFormatExt.Format.cbSize               = 22U;
-        out->WaveFormatExt.Samples.wValidBitsPerSample = (USHORT)bits;
+        out->WaveFormatExt.Samples.wValidBitsPerSample = QCOMAUD_BITS_PER_SAMPLE;
         out->WaveFormatExt.dwChannelMask               = KSAUDIO_SPEAKER_STEREO;
         out->WaveFormatExt.SubFormat                   = g_GuidSubPcm;
         return STATUS_SUCCESS;

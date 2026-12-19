@@ -1,7 +1,7 @@
 /*
  * qcom_lpass_proto.h - pure C11 helpers for SHENG (sheng / SM8550) DMIC capture groundwork.
  *
- * Dependency-free: <stdint.h>/<stddef.h> only,
+ * NOT included by QcomAudio.sys yet (no behaviour change). Dependency-free: <stdint.h>/<stddef.h> only,
  * every helper validates its inputs and never shifts/multiplies past 32 bits.
  *
  * Sources of truth (see drivers/shengaudio/AUDIO_CAPTURE_GROUND_TRUTH.md for the full evidence):
@@ -272,7 +272,7 @@ QCOMAUD_INLINE uint32_t qcomaud_codec_dma_ch_mask(uint32_t num_channels)
 /* ---------------------------------------------------------------------------------------------
  * 4. PCM capture format arithmetic for the future PortCls capture pin (WAVEFORMATEX rules)
  * ------------------------------------------------------------------------------------------- */
-#define QCOMAUD_CAP_RATE_HZ   48000u /* default capture rate */
+#define QCOMAUD_CAP_RATE_HZ   48000u /* = QCOMAUD_SAMPLE_RATE of the playback path; capture rate UNVERIFIED on device */
 #define QCOMAUD_CAP_BITS      16u
 #define QCOMAUD_CAP_MAX_CH    4u     /* repo doc: resourcemanager.xml capture backend "1-4 ch" (UNVERIFIED) */
 
@@ -300,45 +300,10 @@ QCOMAUD_INLINE int qcomaud_pcm_bytes_for_ms(uint32_t rate, uint32_t channels, ui
     return 0;
 }
 
-/* WaveRT uses left-aligned valid bits. AudioReach uses signed Q15 or
- * right-aligned Q23. WaveRT can also carry packed 24-bit PCM. */
-QCOMAUD_INLINE uint32_t qaud_host_frame(uint32_t width) {
-    return width == 24U ? 6U : width == 32U ? 8U : 4U;
-}
-QCOMAUD_INLINE uint32_t qaud_valid_from_width(uint32_t width) {
-    return width == 16U ? 16U : (width == 24U || width == 32U) ? 24U : 0U;
-}
-/* Unpack to Windows left-aligned S24-in-32 before the existing in-place EQ. */
-QCOMAUD_INLINE void qaud_unpack24(uint32_t *dst, const uint8_t *src, uint32_t samples) {
-    for (uint32_t i = 0; i < samples; ++i, src += 3)
-        dst[i] = ((uint32_t)src[0] << 8) | ((uint32_t)src[1] << 16) | ((uint32_t)src[2] << 24);
-}
-QCOMAUD_INLINE uint32_t qaud_container(uint32_t bits) { return bits == 24U ? 32U : 16U; }
-QCOMAUD_INLINE uint32_t qaud_frame(uint32_t bits) { return qaud_container(bits) / 4U; }
-QCOMAUD_INLINE uint32_t qcomaud_10ms_bytes(uint32_t bits) { return 480U * qaud_frame(bits); }
-QCOMAUD_INLINE int qaud_valid_bits(uint32_t bits) { return bits == 16U || bits == 24U; }
-
-/* CS35L43 reference clock and FS monitor settings at a fixed 48 kHz. */
-typedef struct { uint32_t bclk, pll, monitor; } QAUD_CLOCK;
-QCOMAUD_INLINE QAUD_CLOCK qaud_clock(uint32_t bits) {
-    const QAUD_CLOCK s16 = {1536000U, 0x1bU, 71U | (115U << 12)};
-    const QAUD_CLOCK s24 = {3072000U, 0x21U, 36U | (60U << 12)};
-    return bits == 24U ? s24 : s16;
-}
-
-/* Leave at least one chunk outside the initial refill burst so a single
- * poll cannot consume an entire WaveRT ring. Stage slots are 64 B aligned. */
-QCOMAUD_INLINE uint32_t qaud_queue_depth(uint32_t ring, uint32_t stage, uint32_t chunk, uint32_t target) {
-    if (!chunk || ring / chunk < 2U) return 0U;
-    uint32_t limit = ring / chunk - 1U;
-    uint32_t slots = stage / chunk;
-    if (limit > slots) limit = slots;
-    return limit < target ? limit : target;
-}
-
+/* The only capture format this groundwork plans for: 48 kHz, 16-bit, 1..4 channels. 0 = accepted. */
 QCOMAUD_INLINE int qcomaud_capture_fmt_check(uint32_t rate, uint32_t channels, uint32_t bits)
 {
-    if (rate != QCOMAUD_CAP_RATE_HZ || !qaud_valid_bits(bits)) return -1;
+    if (rate != QCOMAUD_CAP_RATE_HZ || bits != QCOMAUD_CAP_BITS) return -1;
     if (channels == 0u || channels > QCOMAUD_CAP_MAX_CH) return -1;
     return 0;
 }

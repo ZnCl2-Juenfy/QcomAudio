@@ -16,7 +16,7 @@ class CaptureTest(unittest.TestCase):
         self.source = src.read_text(encoding='utf-8')
 
     def test_capture_events(self):
-        self.assertIn('QCOMAUD_SAMPLE_RATE / 100U /* num_frames_per_buffer', self.source)
+        self.assertIn('480U /* num_frames_per_buffer', self.source)
         self.assertIn('KeSetEvent(&Hw->CapPumpTickEvent', self.source)
         start = self.source.split('NTSTATUS QcomAudHwCapStartStream(')[1].split('VOID QcomAudHwCapStopStream(')[0]
         self.assertLess(start.index('KeClearEvent(&Hw->CapPumpIdleEvent'), start.index('KeSetEvent(&Hw->CapPumpWakeEvent'))
@@ -42,13 +42,13 @@ class CaptureTest(unittest.TestCase):
         code += section('static uint32_t CapRingOffset(', 'static VOID QcomAudCapPumpThreadProc(')
         code += section('VOID QcomAudHwCapGetPosition(', 'NTSTATUS QcomAudHwCapRegisterEvent(')
         code += 'static void receive(QCOM_AUD_HW *Hw, uint32_t addrLo, uint32_t dataOff, uint32_t dataSz) {\n'
-        code += '    const uint32_t slotSz=qcomaud_10ms_bytes(Hw->CapBits), period=slotSz, nSlots=4, tokBase=0x7000; do {\n'
+        code += '    const uint32_t slotSz=1920, period=1920, nSlots=4, tokBase=0x7000; do {\n'
         code += section('                uint32_t stageOff = addrLo -', '                /* Re-queue this slot')
         code += '} while (0); }\n' + CASES
         src = self.root / 'capture.c'
         src.write_text(code, encoding='utf-8')
         binary = self.root / 'capture.exe'
-        subprocess.run([cc, '-std=c11', '-O2', '-I', str(Path(__file__).resolve().parents[1] / 'src'), str(src), '-o', str(binary)], check=True)
+        subprocess.run([cc, '-std=c11', '-O2', str(src), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, timeout=10)
 
 
@@ -56,7 +56,7 @@ STUBS = r'''
 #include <stdint.h>
 #include <assert.h>
 #include <string.h>
-#include "qcom_lpass_proto.h"
+#define QCOMAUD_BLOCK_ALIGN 4U
 #define VOID void
 #define MAX_CAP_DONE_Q 32U
 #define AR_DATA_CMD_RSP_RD_SH_MEM_EP_DONE_V2 0x05001005U
@@ -77,8 +77,7 @@ STUBS = r'''
 #define SignalCapNotifyEvents(a) (++notifications)
 struct clock { int QuadPart; };
 typedef struct {
-    uint32_t CapBits, CapWidth;
-    uint8_t CapStageVa[16384], *CapRingVa;
+    uint8_t CapStageVa[8192], *CapRingVa;
     uint32_t CapStageDmaAddr, CapRingSize, CapLastDoneQpc;
     int64_t CapWriteBytes;
 } QCOM_AUD_HW;
@@ -90,7 +89,6 @@ CASES = r'''
 int main(void) {
     QCOM_AUD_HW hw = {0};
     uint64_t w, r;
-    hw.CapBits = hw.CapWidth = 16;
     hw.CapStageDmaAddr = 0x10000;
     QcomAudHwCapGetPosition(&hw, &w, &r);
     assert(w == 0 && r == 0);
@@ -137,31 +135,6 @@ int main(void) {
     receive(&hw, hw.CapStageDmaAddr, 0, 768);
     QcomAudHwCapGetPosition(&hw, &w, &r);
     assert(notifications == 1 && w == 1920 && r == w);
-    /* Q23 signs, low bits, a split packet and last slot of the 16 KiB mapping. */
-    uint32_t wide[1920] = {0}, samples[] = {1, 0xffffff, 0x800000, 0x7fffff};
-    hw.CapBits = 24; hw.CapWidth = 32;
-    hw.CapRingVa = (uint8_t *)wide;
-    hw.CapRingSize = sizeof(wide);
-    hw.CapWriteBytes = sizeof(wide) - 8;
-    memcpy(hw.CapStageVa + 3*3840 + 8, samples, sizeof(samples));
-    receive(&hw, hw.CapStageDmaAddr + 3*3840, 8, sizeof(samples));
-    assert(wide[1918] == 256 && wide[1919] == 0xffffff00U);
-    assert(wide[0] == 0x80000000U && wide[1] == 0x7fffff00U && peakAbs == 8388608);
-    QcomAudHwCapGetPosition(&hw, &w, &r);
-    assert(w == 8 && r == w);
-    receive(&hw, hw.CapStageDmaAddr, 4, 8);
-    receive(&hw, hw.CapStageDmaAddr, 0, 12);
-    assert(invalid == 8 && hw.CapWriteBytes == sizeof(wide)+8);
-    uint8_t packed[5760] = {0};
-    uint32_t unpacked[4];
-    hw.CapWidth = 24;
-    hw.CapRingVa = packed; hw.CapRingSize = sizeof(packed);
-    hw.CapWriteBytes = sizeof(packed) - 6;
-    receive(&hw, hw.CapStageDmaAddr + 3*3840, 8, sizeof(samples));
-    qaud_unpack24(unpacked, packed + sizeof(packed) - 6, 2);
-    qaud_unpack24(unpacked+2, packed, 2);
-    for (int i=0; i<4; ++i) assert(unpacked[i] == samples[i] << 8);
-    assert(hw.CapWriteBytes == sizeof(packed) + 6);
     return 0;
 }
 '''
