@@ -301,7 +301,18 @@ QCOMAUD_INLINE int qcomaud_pcm_bytes_for_ms(uint32_t rate, uint32_t channels, ui
 }
 
 /* WaveRT uses left-aligned valid bits. AudioReach uses signed Q15 or
- * right-aligned Q23. Both use the same stereo container size per frame. */
+ * right-aligned Q23. WaveRT can also carry packed 24-bit PCM. */
+QCOMAUD_INLINE uint32_t qaud_host_frame(uint32_t width) {
+    return width == 24U ? 6U : width == 32U ? 8U : 4U;
+}
+QCOMAUD_INLINE uint32_t qaud_valid_from_width(uint32_t width) {
+    return width == 16U ? 16U : (width == 24U || width == 32U) ? 24U : 0U;
+}
+/* Unpack to Windows left-aligned S24-in-32 before the existing in-place EQ. */
+QCOMAUD_INLINE void qaud_unpack24(uint32_t *dst, const uint8_t *src, uint32_t samples) {
+    for (uint32_t i = 0; i < samples; ++i, src += 3)
+        dst[i] = ((uint32_t)src[0] << 8) | ((uint32_t)src[1] << 16) | ((uint32_t)src[2] << 24);
+}
 QCOMAUD_INLINE uint32_t qaud_container(uint32_t bits) { return bits == 24U ? 32U : 16U; }
 QCOMAUD_INLINE uint32_t qaud_frame(uint32_t bits) { return qaud_container(bits) / 4U; }
 QCOMAUD_INLINE uint32_t qcomaud_10ms_bytes(uint32_t bits) { return 480U * qaud_frame(bits); }

@@ -19,6 +19,15 @@ int main(void) {
         assert(qaud_queue_depth(20*ms, 8192, 5*ms, 3) == 3);
         assert(qaud_queue_depth(20*ms, 4*ms, 2*ms, 6) == 2);
     }
+    assert(qaud_host_frame(24) == 6 && qaud_host_frame(32) == 8);
+    assert(qaud_valid_from_width(24) == 24 && qaud_valid_from_width(32) == 24);
+    assert(qaud_valid_from_width(20) == 0);
+    uint8_t packed[] = {0, 1, 0, 0xff, 0xff, 0xff, 0, 0, 0x80, 0xff, 0xff, 0x7f};
+    int32_t expanded[4];
+    qaud_unpack24((uint32_t *)expanded, packed, 4);
+    qaud_process_stereo(NULL, NULL, expanded, expanded, 2, 0, 24);
+    assert(expanded[0] == 256 && expanded[1] == -1);
+    assert(expanded[2] == -8388608 && expanded[3] == 8388607);
     int32_t input[] = {256, -256, 0x12345600, -0x12345600, INT32_MIN, 0x7fffff00};
     int32_t output[6] = {0};
     QCOMAUD_SPK_EQ_BLOB cfg = {0};

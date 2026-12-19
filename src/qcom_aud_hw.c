@@ -372,7 +372,7 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #endif
 
 #define LOG_CAP 32768U
-#define QCOMAUD_LOG_MAX_BYTES (64ULL * 1024ULL)
+#define QCOMAUD_LOG_MAX_BYTES (512ULL * 1024ULL) /* leave room after charger boot logs */
 static KSPIN_LOCK g_logLock;
 static BOOLEAN    g_logLockInit = FALSE;
 static char       g_logBuf[LOG_CAP];
@@ -957,7 +957,7 @@ struct _QCOM_AUD_HW {
     uint32_t            CapRingSize;
     uint32_t            CapAllocSize;
     uint32_t            CapNotifyCount;
-    uint32_t            CapBits;
+    uint32_t            CapBits, CapWidth;
     uint32_t            CapPeriodBytes;
     uint8_t            *CapStageVa;
     uint64_t            CapStagePa;
@@ -1000,7 +1000,7 @@ struct _QCOM_AUD_HW {
     KSPIN_LOCK          EqLock;
     QCOMAUD_SPK_EQ_BLOB EqCfg;
     QCOMAUD_SPK_EQ_STATE SpkEq;
-    uint32_t PlayBits;
+    uint32_t PlayBits, PlayWidth;
     uint32_t HaloBits[6];
     ULONG               UcsiStartDelayMs;
     ULONG               FgInitDelayMs;
@@ -4371,7 +4371,9 @@ static VOID SignalNotificationEvents(QCOM_AUD_HW *Hw) {
 }
 
 static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
-    const uint32_t sz = Hw->ChunkBytes;
+    const uint32_t input = Hw->ChunkBytes;
+    const uint32_t frames = input / qaud_host_frame(Hw->PlayWidth);
+    const uint32_t sz = frames * qaud_frame(Hw->PlayBits);
     const uint32_t stride = (sz + 63U) & ~63U;
     if (!Hw->StageVa || sz == 0U || sz > Hw->StageSize) {
         return FALSE;
@@ -4388,10 +4390,10 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
     if (Silence) {
         RtlZeroMemory(dst, sz);
     } else {
-        if (!Hw->RingVa || Hw->RingSize < sz) {
+        if (!Hw->RingVa || Hw->RingSize < input) {
             return FALSE;
         }
-        if (ringOff + sz > Hw->RingSize) {
+        if (ringOff + input > Hw->RingSize) {
             ringOff = 0U;
         }
         /* Copy WaveRT PCM into dedicated ADSP staging slot with live 10-band PixelOS/user speaker EQ */
@@ -4403,8 +4405,12 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
             KeReleaseSpinLock(&Hw->EqLock, irql);
         }
         int32_t liveVolFixedDb = (int32_t)(((int64_t)Hw->VolFixedDb[0] + (int64_t)Hw->VolFixedDb[1]) / 2LL);
-        qaud_process_stereo(&Hw->SpkEq, &eqSnap, dst, Hw->RingVa + ringOff,
-                            sz / qaud_frame(Hw->PlayBits), liveVolFixedDb, Hw->PlayBits);
+        const uint8_t *src = Hw->RingVa + ringOff;
+        if (Hw->PlayWidth == 24U) {
+            qaud_unpack24((uint32_t *)dst, src, frames * 2U);
+            src = dst;
+        }
+        qaud_process_stereo(&Hw->SpkEq, &eqSnap, dst, src, frames, liveVolFixedDb, Hw->PlayBits);
     }
     /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
     QcomCleanCacheRange(dst, sz);
@@ -4435,7 +4441,7 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
     }
     Hw->StageSlotIdx = (slot + 1U) % numSlots;
     if (!Silence) {
-        Hw->NextSubmitOff = (ringOff + sz) % Hw->RingSize;
+        Hw->NextSubmitOff = (ringOff + input) % Hw->RingSize;
     }
     return TRUE;
 }
@@ -7114,14 +7120,15 @@ NTSTATUS QcomAudHwAttachRing(
     ULONG       RingSize,
     ULONG       AllocSize,
     ULONG       NotificationCount,
-    ULONG        ValidBits,
+    ULONG        HostWidth,
     ULONG      *OutFifoBytes
 ) {
-    const uint32_t ms = 48U * qaud_frame(ValidBits);
-    if (!Hw || !RingVa || !qaud_valid_bits(ValidBits) || AllocSize < RingSize ||
+    const uint32_t ms = 48U * qaud_host_frame(HostWidth);
+    if (!Hw || !RingVa || !qaud_valid_from_width(HostWidth) || AllocSize < RingSize ||
         RingSize < 10U * ms || RingSize % (5U * ms)) return STATUS_INVALID_PARAMETER;
     LockMutex(&Hw->CtrlLock);
-    Hw->PlayBits = ValidBits;
+    Hw->PlayWidth = HostWidth;
+    Hw->PlayBits = qaud_valid_from_width(HostWidth);
     Hw->RingVa      = (uint8_t *)RingVa;
     Hw->RingPa      = RingPa;
     Hw->DspDmaAddr  = RingPa | AUDIO_SMMU_SID_BITS;
@@ -7137,7 +7144,9 @@ NTSTATUS QcomAudHwAttachRing(
     } else {
         Hw->ChunkBytes = RingSize < 20U * ms ? ms : 5U * ms;
     }
-    Hw->MaxInFlight = qaud_queue_depth(RingSize, Hw->StageSize, Hw->ChunkBytes,
+    const uint32_t frames = Hw->ChunkBytes / qaud_host_frame(HostWidth);
+    Hw->MaxInFlight = qaud_queue_depth(RingSize / qaud_host_frame(HostWidth),
+                                         Hw->StageSize / qaud_frame(Hw->PlayBits), frames,
                                          Hw->ChunkBytes == ms ? 8U : Hw->ChunkBytes == 2U*ms ? 6U : 3U);
     Hw->FifoBytes = QCOMAUD_HW_FIFO_BYTES;
     if (OutFifoBytes) *OutFifoBytes = Hw->FifoBytes;
@@ -7472,7 +7481,7 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
 
     ULONGLONG basePlay  = (ULONGLONG)((Hw->CompletedBytes > 0) ? Hw->CompletedBytes : 0);
     LONGLONG  baseQpc   = Hw->LastDoneQpc;
-    ULONG     align = qaud_frame(Hw->PlayBits);
+    ULONG     align = qaud_host_frame(Hw->PlayWidth);
     ULONG     ringSize  = Hw->RingSize;
     ULONG     chunkBytes = Hw->ChunkBytes;
     ULONG     fifoBytes = Hw->FifoBytes;
@@ -7485,7 +7494,7 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
             subBytes = (dt * (ULONGLONG)QCOMAUD_SAMPLE_RATE * align) / (ULONGLONG)Hw->QpcFreq.QuadPart;
             ULONGLONG cap = (chunkBytes > align) ? (ULONGLONG)(chunkBytes - align) : 0ULL;
             if (subBytes > cap) subBytes = cap;
-            subBytes &= ~((ULONGLONG)(align - 1U));
+            subBytes -= subBytes % align;
         }
         playPos = basePlay + subBytes;
         if ((LONGLONG)playPos < Hw->LastReportedPlay) {
@@ -7499,9 +7508,9 @@ VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *
     /* IMiniportWaveRTStream::GetPosition returns cyclic buffer-relative offsets [0, RingSize) */
     if (ringSize > 0U) {
         ULONGLONG playOff = playPos % (ULONGLONG)ringSize;
-        playOff &= ~((ULONGLONG)(align - 1U));
+        playOff -= playOff % align;
         ULONGLONG writeOff = active ? ((playOff + (ULONGLONG)fifoBytes) % (ULONGLONG)ringSize) : playOff;
-        writeOff &= ~((ULONGLONG)(align - 1U));
+        writeOff -= writeOff % align;
         *OutPlayOffset  = playOff;
         *OutWriteOffset = writeOff;
     } else {
@@ -7949,12 +7958,15 @@ static int CapValidPcm(uint32_t off, uint32_t bytes, uint32_t slotBytes, uint32_
            (off % frame) == 0U && (bytes % frame) == 0U;
 }
 
-static void CapCopyPcm(uint8_t *dst, const uint8_t *src, uint32_t bytes, uint32_t bits) {
-    if (bits == 16U) {
-        RtlCopyMemory(dst, src, bytes);
+static void CapCopyPcm(uint8_t *dst, const uint8_t *src, uint32_t frames, uint32_t width) {
+    if (width == 16U) {
+        RtlCopyMemory(dst, src, frames * 4U);
+    } else if (width == 24U) {
+        for (uint32_t i = 0; i < frames * 2U; ++i, src += 4, dst += 3) {
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+        }
     } else {
-        /* Q23 on the DSP to left-justified valid bits in WAVEFORMATEXTENSIBLE. */
-        for (uint32_t i = 0; i < bytes / 4U; ++i)
+        for (uint32_t i = 0; i < frames * 2U; ++i)
             ((uint32_t *)dst)[i] = ((const uint32_t *)src)[i] << 8;
     }
 }
@@ -8033,17 +8045,21 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
                 if (Hw->CapRingVa && Hw->CapRingSize > 0U) {
                     uint64_t wpos = (uint64_t)Hw->CapWriteBytes;
                     uint32_t ringOff = CapRingOffset(wpos, Hw->CapRingSize);
-                    uint32_t first = Hw->CapRingSize - ringOff;
-                    if (first > dataSz) first = dataSz;
-                    CapCopyPcm(Hw->CapRingVa + ringOff, pcm, first, Hw->CapBits);
-                    if (dataSz > first) CapCopyPcm(Hw->CapRingVa, pcm + first, dataSz - first, Hw->CapBits);
+                    const uint32_t srcFrame = qaud_frame(Hw->CapBits);
+                    const uint32_t dstFrame = qaud_host_frame(Hw->CapWidth);
+                    const uint32_t frames = dataSz / srcFrame;
+                    const uint32_t written = frames * dstFrame;
+                    uint32_t first = (Hw->CapRingSize - ringOff) / dstFrame;
+                    if (first > frames) first = frames;
+                    CapCopyPcm(Hw->CapRingVa + ringOff, pcm, first, Hw->CapWidth);
+                    if (frames > first) CapCopyPcm(Hw->CapRingVa, pcm + first * srcFrame, frames - first, Hw->CapWidth);
                     KIRQL irql;
                     KeAcquireSpinLock(&Hw->CapPosLock, &irql);
-                    Hw->CapWriteBytes += (LONG64)dataSz;
+                    Hw->CapWriteBytes += (LONG64)written;
                     Hw->CapLastDoneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                     KeReleaseSpinLock(&Hw->CapPosLock, irql);
 
-                    if (wpos / period != (wpos + dataSz) / period) {
+                    if (wpos / period != (wpos + written) / period) {
                         SignalCapNotifyEvents(Hw);
                     }
                 }
@@ -8075,13 +8091,14 @@ NTSTATUS QcomAudHwCapAttachRing(
     ULONG        RingSize,
     ULONG        AllocSize,
     ULONG        NotificationCount,
-    ULONG        ValidBits,
+    ULONG        HostWidth,
     ULONG       *OutFifoBytes
 ) {
-    if (!Hw || !RingVa || !qaud_valid_bits(ValidBits) || AllocSize < RingSize ||
-        RingSize < 2U * qcomaud_10ms_bytes(ValidBits) || (RingSize % qaud_frame(ValidBits))) return STATUS_INVALID_PARAMETER;
+    if (!Hw || !RingVa || !qaud_valid_from_width(HostWidth) || AllocSize < RingSize ||
+        RingSize < 960U * qaud_host_frame(HostWidth) || (RingSize % qaud_host_frame(HostWidth))) return STATUS_INVALID_PARAMETER;
     LockMutex(&Hw->CtrlLock);
-    Hw->CapBits = ValidBits;
+    Hw->CapWidth = HostWidth;
+    Hw->CapBits = qaud_valid_from_width(HostWidth);
     Hw->CapRingVa      = (uint8_t *)RingVa;
     Hw->CapRingPa      = RingPa;
     KIRQL irql;
@@ -8092,7 +8109,7 @@ NTSTATUS QcomAudHwCapAttachRing(
     Hw->CapAllocSize   = AllocSize;
     Hw->CapNotifyCount = (NotificationCount > 0U) ? NotificationCount : 2U;
     Hw->CapPeriodBytes = RingSize / Hw->CapNotifyCount;
-    if (Hw->CapPeriodBytes < qcomaud_10ms_bytes(Hw->CapBits)) Hw->CapPeriodBytes = qcomaud_10ms_bytes(Hw->CapBits);
+    if (Hw->CapPeriodBytes < 480U * qaud_host_frame(HostWidth)) Hw->CapPeriodBytes = 480U * qaud_host_frame(HostWidth);
     UnlockMutex(&Hw->CtrlLock);
     if (OutFifoBytes) *OutFifoBytes = QCOMAUD_HW_FIFO_BYTES;
 #if QCOMAUD_VERBOSE_LOG
@@ -8120,7 +8137,7 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
     if (!Hw) return STATUS_INVALID_PARAMETER;
     if (!Hw->CapPumpThreadObj || !Hw->CapStageVa || !Hw->CapStageDmaAddr ||
         Hw->CapStageSize < 4U * qcomaud_10ms_bytes(Hw->CapBits) || !Hw->CapRingVa ||
-        Hw->CapRingSize < qcomaud_10ms_bytes(Hw->CapBits)) return STATUS_DEVICE_NOT_READY;
+        Hw->CapRingSize < 480U * qaud_host_frame(Hw->CapWidth)) return STATUS_DEVICE_NOT_READY;
     if (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0)) return STATUS_SUCCESS;
 
     LockMutex(&Hw->CtrlLock);

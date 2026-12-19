@@ -77,7 +77,7 @@ STUBS = r'''
 #define SignalCapNotifyEvents(a) (++notifications)
 struct clock { int QuadPart; };
 typedef struct {
-    uint32_t CapBits;
+    uint32_t CapBits, CapWidth;
     uint8_t CapStageVa[16384], *CapRingVa;
     uint32_t CapStageDmaAddr, CapRingSize, CapLastDoneQpc;
     int64_t CapWriteBytes;
@@ -90,7 +90,7 @@ CASES = r'''
 int main(void) {
     QCOM_AUD_HW hw = {0};
     uint64_t w, r;
-    hw.CapBits = 16;
+    hw.CapBits = hw.CapWidth = 16;
     hw.CapStageDmaAddr = 0x10000;
     QcomAudHwCapGetPosition(&hw, &w, &r);
     assert(w == 0 && r == 0);
@@ -139,7 +139,7 @@ int main(void) {
     assert(notifications == 1 && w == 1920 && r == w);
     /* Q23 signs, low bits, a split packet and last slot of the 16 KiB mapping. */
     uint32_t wide[1920] = {0}, samples[] = {1, 0xffffff, 0x800000, 0x7fffff};
-    hw.CapBits = 24;
+    hw.CapBits = 24; hw.CapWidth = 32;
     hw.CapRingVa = (uint8_t *)wide;
     hw.CapRingSize = sizeof(wide);
     hw.CapWriteBytes = sizeof(wide) - 8;
@@ -152,6 +152,16 @@ int main(void) {
     receive(&hw, hw.CapStageDmaAddr, 4, 8);
     receive(&hw, hw.CapStageDmaAddr, 0, 12);
     assert(invalid == 8 && hw.CapWriteBytes == sizeof(wide)+8);
+    uint8_t packed[5760] = {0};
+    uint32_t unpacked[4];
+    hw.CapWidth = 24;
+    hw.CapRingVa = packed; hw.CapRingSize = sizeof(packed);
+    hw.CapWriteBytes = sizeof(packed) - 6;
+    receive(&hw, hw.CapStageDmaAddr + 3*3840, 8, sizeof(samples));
+    qaud_unpack24(unpacked, packed + sizeof(packed) - 6, 2);
+    qaud_unpack24(unpacked+2, packed, 2);
+    for (int i=0; i<4; ++i) assert(unpacked[i] == samples[i] << 8);
+    assert(hw.CapWriteBytes == sizeof(packed) + 6);
     return 0;
 }
 '''
