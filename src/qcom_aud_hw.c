@@ -5907,21 +5907,26 @@ static void BmIoPenSample(uint32_t valid, const uint32_t raw[7]) {
     }
 }
 
-/* Single volatile value, independent of the size-limited diagnostic log. */
+/* Both volatile reports describe one sample, independent of the diagnostic log. */
 static void BmIoPdSample(const BM_CLIENT *cli) {
     UNICODE_STRING path, value;
     OBJECT_ATTRIBUTES oa;
     HANDLE key;
-    BM_PD_SAMPLE sample;
+    BM_PD_SAMPLE_V2 sample;
     C_ASSERT(sizeof(BM_PD_SAMPLE) == 96);
+    C_ASSERT(sizeof(BM_PD_SAMPLE_V2) == 152);
     RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\PdTelemetry");
     InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL))) return;
-    RtlInitUnicodeString(&value, L"SampleV1");
+    RtlInitUnicodeString(&value, L"SampleV2");
     if (cli) {
-        bm_pd_sample(cli, KeQueryInterruptTime(), &sample);
+        bm_pd_sample_v2(cli, KeQueryInterruptTime(), &sample);
         (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample, sizeof(sample));
+        RtlInitUnicodeString(&value, L"SampleV1");
+        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample.v1, sizeof(sample.v1));
     } else {
+        (void)ZwDeleteValueKey(key, &value);
+        RtlInitUnicodeString(&value, L"SampleV1");
         (void)ZwDeleteValueKey(key, &value);
     }
     ZwClose(key);

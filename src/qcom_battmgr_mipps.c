@@ -525,6 +525,18 @@ void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
     cli->altmode_ctx          = altmode_ctx;
 }
 
+static void bm_reset_pd_lists(BM_CLIENT *cli) {
+    cli->ucsi_partner_pdo_count = 0U;
+    cli->ucsi_source_complete = 0U;
+    cli->ucsi_pdos_pending = 0U;
+    cli->ucsi_sink_pdo_count = 0U;
+    cli->ucsi_sink_state = BM_PDOS_UNKNOWN;
+    memset(cli->ucsi_partner_pdos, 0, sizeof(cli->ucsi_partner_pdos));
+    memset(cli->ucsi_sink_pdos, 0, sizeof(cli->ucsi_sink_pdos));
+    cli->pd_sample_dirty = 1U;
+    cli->pd_fresh = cli->pd_refresh_mask = 0U;
+}
+
 void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli) return;
     cli->started              = 1;
@@ -535,14 +547,12 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_inflight_op     = 0;
     cli->ucsi_connect_change_latched = 0;
     cli->ucsi_pdos_unsupported = 0U;
-    cli->ucsi_pdos_pending = 0U;
-    cli->ucsi_partner_pdo_count = 0U;
+    cli->ucsi_sink_unsupported = 0U;
+    bm_reset_pd_lists(cli);
     cli->ucsi_connected = 0U;
     cli->ucsi_rdo = 0U;
     cli->ucsi_status_pd_version = 0U;
     cli->ucsi_local_pd_version = 0U;
-    cli->pd_sample_dirty = 1U;
-    cli->pd_fresh = cli->pd_refresh_mask = 0U;
     cli->ucsi_start_at_ms     = now_ms + cli->ucsi_start_delay_ms;
     cli->fg_start_at_ms       = now_ms + cli->fg_init_delay_ms;
     cli->pan_enable_sent      = 0;
@@ -667,6 +677,20 @@ static int bm_ucsi_send_write(BM_CLIENT *cli, uint64_t command, uint64_t now_ms)
     return 0;
 }
 
+static void bm_ucsi_fail_pdos(BM_CLIENT *cli) {
+    if (cli->ucsi_step == UCSI_STEP_GET_PDOS) {
+        cli->ucsi_pdos_pending = 0U;
+        cli->ucsi_source_complete = 0U;
+    } else if (cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS) {
+        cli->ucsi_sink_state = cli->ucsi_sink_unsupported ? BM_PDOS_UNSUPPORTED : BM_PDOS_FAILED;
+        cli->ucsi_sink_pdo_count = 0U;
+        memset(cli->ucsi_sink_pdos, 0, sizeof(cli->ucsi_sink_pdos));
+    } else {
+        return;
+    }
+    cli->pd_sample_dirty = 1U;
+}
+
 static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
                               uint32_t expect_cci_mask, int needs_ack_cc, uint64_t now_ms) {
     cli->ucsi_step             = step;
@@ -679,6 +703,7 @@ static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
     if (bm_ucsi_send_write(cli, cmd, now_ms) == 0) {
         cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
     } else {
+        bm_ucsi_fail_pdos(cli);
         cli->ucsi_sub = UCSI_SUB_NONE;
         if (cli->ucsi_ready) {
             cli->ucsi_step = UCSI_STEP_READY;
@@ -745,14 +770,14 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     cli->pd_sample_dirty = 1U;
     if (!pd_sink || gen_bumped || prev_op != opmode || prev_dir != power_dir ||
         (change_bits & (UCSI_CONSTAT_CHANGE_PDOS | UCSI_CONSTAT_PD_RESET))) {
-        cli->pd_fresh = cli->pd_refresh_mask = 0U;
-        memset(cli->ucsi_partner_pdos, 0, sizeof(cli->ucsi_partner_pdos));
-        cli->ucsi_partner_pdo_count = 0U;
+        bm_reset_pd_lists(cli);
         /* sheng's 1.1 PPM leaves all optional feature bits zero. Probe once
          * on PD entry and stop probing if the PPM replies NOT_SUPPORTED. */
-        cli->ucsi_pdos_pending = pd_sink && !cli->ucsi_pdos_unsupported &&
-            ((cli->ucsi_features & UCSI_CAP_PDO_DETAILS) ||
-             (cli->ucsi_version == 0x0110U && cli->ucsi_features == 0U));
+        if (pd_sink && ((cli->ucsi_features & UCSI_CAP_PDO_DETAILS) ||
+            (cli->ucsi_version == 0x0110U && cli->ucsi_features == 0U))) {
+            cli->ucsi_pdos_pending = !cli->ucsi_pdos_unsupported;
+            cli->ucsi_sink_state = cli->ucsi_sink_unsupported ? BM_PDOS_UNSUPPORTED : BM_PDOS_PENDING;
+        }
     }
     if (!connected) {
         cli->ucsi_data_host_requested = 0;
@@ -811,29 +836,76 @@ void bm_pd_sample(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE *out) {
     if (cli->pd_fresh & 64U) out->apdo_max = snap->ApdoMax;
 }
 
-static void bm_ucsi_read_partner_pdos(BM_CLIENT *cli, const uint8_t *mi) {
+void bm_pd_sample_v2(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V2 *out) {
+    memset(out, 0, sizeof(*out));
+    bm_pd_sample(cli, stamp, &out->v1);
+    if (cli->ucsi_ready) out->features = cli->ucsi_features;
+    if (cli->ucsi_ready && cli->ucsi_connected && !cli->ucsi_power_dir &&
+        cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
+        /* Do not publish a completed list until its command has been acknowledged. */
+        out->source_complete = cli->ucsi_source_complete && cli->ucsi_step != UCSI_STEP_GET_PDOS;
+        out->sink_state = cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS ? BM_PDOS_PENDING : cli->ucsi_sink_state;
+        if (out->sink_state == BM_PDOS_COMPLETE) {
+            out->sink_count = cli->ucsi_sink_pdo_count;
+            memcpy(out->sink_pdos, cli->ucsi_sink_pdos, out->sink_count * sizeof(uint32_t));
+        }
+    }
+    if (!out->v1.online) return;
+    if (cli->pd_fresh & BM_PD_MAX_FRESH) {
+        out->current_valid |= 1U;
+        out->current_max_ma = cli->work_snap.UsbCurrentMaxMa;
+    }
+    if (cli->pd_fresh & BM_PD_LIMIT_FRESH) {
+        out->current_valid |= 2U;
+        out->input_limit_ma = cli->work_snap.UsbInputLimitMa;
+    }
+}
+
+static void bm_ucsi_read_pdos(BM_CLIENT *cli, const uint8_t *mi) {
+    int sink = cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS;
+    uint32_t *list = sink ? cli->ucsi_sink_pdos : cli->ucsi_partner_pdos;
+    uint8_t *count = sink ? &cli->ucsi_sink_pdo_count : &cli->ucsi_partner_pdo_count;
     uint32_t length = UCSI_CCI_LENGTH(cli->ucsi_last_cci);
-    uint32_t offset = cli->ucsi_partner_pdo_count;
+    uint32_t offset = *count;
     uint32_t requested = offset == 0U ? 4U : 3U;
     if ((length & 3U) || length > requested * 4U || offset + length / 4U > UCSI_MAX_SOURCE_PDOS) {
         bm_log(cli, "[UCSI-PD] invalid GET_PDOS response length\r\n");
+        bm_ucsi_fail_pdos(cli);
         return;
     }
-    if (length == 0U && !offset) bm_log(cli, "[UCSI-PD] no source PDOs reported\r\n");
     for (uint32_t i = 0U; i < length / 4U; ++i) {
         uint32_t pdo = bm_rd_le32(mi + i * 4U);
-        if (!pdo) return; /* Ignore zero padding from the PPM. */
+        if (!pdo) {
+            /* Trailing zero padding is common. A gap invalidates the page. */
+            for (++i; i < length / 4U; ++i) {
+                if (bm_rd_le32(mi + i * 4U)) {
+                    bm_ucsi_fail_pdos(cli);
+                    return;
+                }
+            }
+            break;
+        }
         uint32_t type = pdo >> 30;
         const char *kind = type == 0U ? "fixed" : type == 1U ? "battery" : type == 2U ? "variable" :
                            (pdo >> 28) == 12U ? "PPS" : (pdo >> 28) == 13U ? "AVS" : "APDO";
-        cli->ucsi_partner_pdos[cli->ucsi_partner_pdo_count++] = pdo;
+        list[(*count)++] = pdo;
         char line[112];
-        bm_snprintf(line, sizeof(line) - 1U, "[UCSI-PD] source PDO%u %s 0x%08x\r\n",
-                    (unsigned)cli->ucsi_partner_pdo_count, kind, (unsigned)pdo);
+        bm_snprintf(line, sizeof(line) - 1U, "[UCSI-PD] %s PDO%u %s 0x%08x\r\n",
+                    sink ? "sink" : "source", (unsigned)*count, kind, (unsigned)pdo);
         line[sizeof(line) - 1U] = 0;
         bm_log(cli, line);
     }
-    cli->ucsi_pdos_pending = offset == 0U && length == 16U;
+    if (!*count) {
+        bm_ucsi_fail_pdos(cli);
+        return;
+    }
+    int more = offset == 0U && *count == 4U;
+    if (sink) {
+        cli->ucsi_sink_state = more ? BM_PDOS_PENDING : BM_PDOS_COMPLETE;
+    } else {
+        cli->ucsi_pdos_pending = more;
+        cli->ucsi_source_complete = !more;
+    }
 }
 
 static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
@@ -857,13 +929,14 @@ static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_init_conn_idx, mi, now_ms);
     } else if (cli->ucsi_step == UCSI_STEP_CONN_STATUS) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_active_conn, mi, now_ms);
-    } else if (cli->ucsi_step == UCSI_STEP_GET_PDOS) {
-        bm_ucsi_read_partner_pdos(cli, mi);
+    } else if (cli->ucsi_step == UCSI_STEP_GET_PDOS || cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS) {
+        bm_ucsi_read_pdos(cli, mi);
     }
 }
 
 static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
     BM_UCSI_STEP done_step = cli->ucsi_step;
+    int acked = cli->ucsi_sub == UCSI_SUB_POLL_ACK && (cli->ucsi_last_cci & UCSI_CCI_ACK_COMPLETE);
     cli->ucsi_sub = UCSI_SUB_NONE;
 
     switch (done_step) {
@@ -963,10 +1036,13 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
         return;
 
     case UCSI_STEP_GET_PDOS:
+    case UCSI_STEP_GET_SINK_PDOS:
         cli->pd_sample_dirty = 1U;
         if (cli->ucsi_cmd_had_error) {
-            cli->ucsi_pdos_pending = 0U;
-            bm_log(cli, "[UCSI-PD] source PDO query failed, retaining PD status\r\n");
+            bm_ucsi_fail_pdos(cli);
+            /* A rejected but acknowledged source query does not block a local query. */
+            if (acked && done_step == UCSI_STEP_GET_PDOS) cli->ucsi_cmd_had_error = 0;
+            bm_log(cli, "[UCSI-PD] PDO query failed, retaining PD status\r\n");
         }
         cli->ucsi_step = UCSI_STEP_READY;
         return;
@@ -1099,6 +1175,8 @@ static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t le
                 cli->ucsi_cmd_had_error = 1;
                 if (cli->ucsi_step == UCSI_STEP_GET_PDOS && (cci & UCSI_CCI_NOT_SUPPORTED) &&
                     cli->ucsi_partner_pdo_count == 0U) cli->ucsi_pdos_unsupported = 1U;
+                if (cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS && (cci & UCSI_CCI_NOT_SUPPORTED) &&
+                    cli->ucsi_sink_pdo_count == 0U) cli->ucsi_sink_unsupported = 1U;
             }
             /* Parse MESSAGE_IN BEFORE sending ACK_CC */
             bm_ucsi_parse_cmd_payload(cli, now_ms);
@@ -1226,7 +1304,7 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->ucsi_inflight_op != 0) {
         if (now_ms >= cli->ucsi_inflight_deadline_ms) {
             bm_log(cli, "[UCSI] GLink transaction timeout\r\n");
-            if (cli->ucsi_step == UCSI_STEP_GET_PDOS) cli->ucsi_pdos_pending = 0U;
+            bm_ucsi_fail_pdos(cli);
             cli->ucsi_inflight_op = 0;
             cli->ucsi_cmd_had_error = 1;
             if (cli->ucsi_ready) {
@@ -1329,12 +1407,24 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
         }
 
         /* Finish connector ACKs and data-role changes before optional discovery. */
-        if (cli->ucsi_step == UCSI_STEP_READY && cli->ucsi_pdos_pending && !cli->ucsi_cmd_had_error) {
-            uint32_t offset = cli->ucsi_partner_pdo_count;
+        if (cli->ucsi_step == UCSI_STEP_READY && cli->ucsi_cmd_had_error) {
             cli->ucsi_pdos_pending = 0U;
-            bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_PDOS,
-                              UCSI_GET_PARTNER_SRC_PDOS(1U, offset, offset ? 3U : 4U),
-                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            if (cli->ucsi_sink_state == BM_PDOS_PENDING) {
+                cli->ucsi_sink_state = BM_PDOS_FAILED;
+                cli->pd_sample_dirty = 1U;
+            }
+            return;
+        }
+        if (cli->ucsi_step == UCSI_STEP_READY &&
+            (cli->ucsi_pdos_pending || cli->ucsi_sink_state == BM_PDOS_PENDING)) {
+            int sink = !cli->ucsi_pdos_pending;
+            uint32_t offset = sink ? cli->ucsi_sink_pdo_count : cli->ucsi_partner_pdo_count;
+            uint32_t count = offset ? 3U : 4U;
+            uint64_t cmd = sink ? UCSI_GET_LOCAL_SINK_PDOS(1U, offset, count) :
+                                  UCSI_GET_PARTNER_SRC_PDOS(1U, offset, count);
+            cli->ucsi_pdos_pending = 0U;
+            bm_ucsi_begin_cmd(cli, sink ? UCSI_STEP_GET_SINK_PDOS : UCSI_STEP_GET_PDOS,
+                              cmd, UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
             if (cli->ucsi_inflight_op) *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
         }
     }
@@ -1608,10 +1698,30 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
             break;
         case BM_USB_TYPE:             cur->UsbType         = v; break;
         case BM_USB_ADAP_TYPE:        cur->UsbAdapType     = v; cli->pd_refresh_mask |= 2U; break;
-        case BM_USB_VOLT_NOW:         cur->UsbVoltageMv    = v / 1000U; cli->pd_refresh_mask |= 4U; break;
-        case BM_USB_CURR_NOW:         cur->UsbCurrentMa    = v / 1000U; cli->pd_refresh_mask |= 8U; break;
-        case BM_USB_CURR_MAX:         cur->UsbCurrentMaxMa = v / 1000U; break;
-        case BM_USB_INPUT_CURR_LIMIT: cur->UsbInputLimitMa = v / 1000U; break;
+        case BM_USB_VOLT_NOW:
+            if (v <= 0x7fffffffU) {
+                cur->UsbVoltageMv = v / 1000U;
+                cli->pd_refresh_mask |= 4U;
+            }
+            break;
+        case BM_USB_CURR_NOW:
+            if (v <= 0x7fffffffU) {
+                cur->UsbCurrentMa = v / 1000U;
+                cli->pd_refresh_mask |= 8U;
+            }
+            break;
+        case BM_USB_CURR_MAX:
+            if (v <= 0x7fffffffU) {
+                cur->UsbCurrentMaxMa = v / 1000U;
+                cli->pd_refresh_mask |= BM_PD_MAX_FRESH;
+            }
+            break;
+        case BM_USB_INPUT_CURR_LIMIT:
+            if (v <= 0x7fffffffU) {
+                cur->UsbInputLimitMa = v / 1000U;
+                cli->pd_refresh_mask |= BM_PD_LIMIT_FRESH;
+            }
+            break;
         case BM_USB_MOISTURE_DET_EN:  cli->usb_moisture_en  = v; break;
         case BM_USB_MOISTURE_DET_STS: cli->usb_moisture_sts = v; break;
         default: break;
@@ -1659,6 +1769,22 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
     }
 }
 
+/* A failed GLINK enqueue can leave a legacy vote pending during renegotiation. */
+static uint32_t bm_legacy_usb_port(const BM_CLIENT *cli) {
+    const WINSHENG_BATTMGR_SNAPSHOT *s = &cli->work_snap;
+    if (!s->UsbOnline || cli->ucsi_ind_pending || cli->ucsi_pending_conn_change) return 0U;
+    if (cli->ucsi_ready) {
+        if (cli->ucsi_step != UCSI_STEP_READY || !cli->ucsi_connected || cli->ucsi_power_dir ||
+            (cli->ucsi_power_op_mode != UCSI_PWR_OPMODE_DEFAULT &&
+             cli->ucsi_power_op_mode != UCSI_PWR_OPMODE_BC)) return 0U;
+    } else if (cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
+        return 0U;
+    }
+    if (s->UsbAdapType != 0U && s->UsbAdapType != WINSHENG_USB_TYPE_SDP &&
+        s->UsbAdapType != WINSHENG_USB_TYPE_CDP) return 0U;
+    return s->RealType ? s->RealType : s->UsbAdapType;
+}
+
 static void bm_evaluate_sdp_cdp_icl(BM_CLIENT *cli, uint64_t now_ms) {
     const WINSHENG_BATTMGR_SNAPSHOT *s = &cli->work_snap;
     if (!s->UsbOnline) {
@@ -1667,23 +1793,7 @@ static void bm_evaluate_sdp_cdp_icl(BM_CLIENT *cli, uint64_t now_ms) {
         cli->icl_last_port_type = 0U;
         return;
     }
-    /* Wait for UCSI init so we know whether this port is already PD before touching ICL */
-    if (!cli->ucsi_ready && cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
-        return;
-    }
-    /* NEVER override PD / PPS / DCP / Type-C wall chargers */
-    if (cli->ucsi_ready && cli->ucsi_connected && cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
-        cli->icl_pending_ua = 0U;
-        return;
-    }
-    if (s->UsbAdapType == WINSHENG_USB_TYPE_PD ||
-        s->UsbAdapType == WINSHENG_USB_TYPE_PD_DRP ||
-        s->UsbAdapType == WINSHENG_USB_TYPE_PD_PPS) {
-        cli->icl_pending_ua = 0U;
-        return;
-    }
-
-    uint32_t port_type = (s->RealType != 0U) ? s->RealType : s->UsbAdapType;
+    uint32_t port_type = bm_legacy_usb_port(cli);
     uint32_t target_ua = 0U;
     if (port_type == WINSHENG_USB_TYPE_SDP) {
         target_ua = BM_SDP_LIMIT_UA;
@@ -3085,6 +3195,10 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
     }
 
     /* Priority 4: Host-side SDP/CDP input current limit policy */
+    if (cli->icl_pending_ua && (cli->icl_last_attach_gen != cli->attach_gen ||
+        bm_legacy_usb_port(cli) != cli->icl_pending_port_type)) {
+        cli->icl_pending_ua = 0U;
+    }
     if (cli->icl_pending_ua != 0U && now_ms >= cli->icl_retry_after_ms) {
         uint32_t ua = cli->icl_pending_ua;
         if (bm_send_prop_req(cli, BM_TASK_SDP_CDP_ICL, BATTMGR_USB_PROPERTY_SET,
