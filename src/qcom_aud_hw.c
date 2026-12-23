@@ -6028,7 +6028,6 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     ULONG initUlogLastTick = 0U;
     ULONG pmicObsDumps = 0U;
     uint64_t reactorStartMs = 0ULL;
-    uint64_t bypassExpiresMs = 0ULL;
     BOOLEAN periodic25Done = FALSE;
     BOOLEAN periodic55Done = FALSE;
     BOOLEAN ucsiReadyDumped = FALSE;
@@ -6124,7 +6123,6 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             pmicObsDumps = 0U;
             pollTicks = 0U;
             reactorStartMs = BmIoNowMs(Hw);
-            bypassExpiresMs = 0ULL;
             InterlockedExchange(&Hw->BattChargeModeRequest, 0);
             periodic25Done = FALSE;
             periodic55Done = FALSE;
@@ -6213,21 +6211,17 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             BOOLEAN eligible = !dispOff && !InterlockedCompareExchange(&Hw->LowPowerEpoch, 0, 0) &&
                 (snap.ValidMask & required) == required && snap.UsbOnline == 1U &&
                 snap.Percent >= 25U && snap.TempC_x100 >= 0 && snap.TempC_x100 < 4200;
-            if (!eligible || request == (LONG)WINSHENG_CHARGE_MODE_AUTO + 1 ||
-                (bypassExpiresMs != 0ULL && nowMs >= bypassExpiresMs)) {
-                bypassExpiresMs = 0ULL;
+            if (!eligible || request == (LONG)WINSHENG_CHARGE_MODE_AUTO + 1) {
                 bm_reactor_set_charge_bypass(&cli, 0);
             } else if (request == (LONG)WINSHENG_CHARGE_MODE_BYPASS + 1 &&
-                       !cli.charge_bypass_needs_clear && bypassExpiresMs == 0ULL) {
+                       !cli.charge_bypass_needs_clear) {
                 bm_reactor_set_charge_bypass(&cli, 1);
-                if (cli.charge_bypass_wanted == 1) bypassExpiresMs = nowMs + 60000ULL;
             }
             if (InterlockedCompareExchange(&Hw->DpTeardownPending, 0, 0) != 0) {
                 QcomAudHwDpTeardownIfIdle(Hw);
             }
             int snapUpdated = 0;
             waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
-            if (bypassExpiresMs != 0ULL && waitMs > 500U) waitMs = 500U;
 
             if (snapUpdated) {
                 PublishBattSnapshot(Hw, &snap);
