@@ -750,6 +750,35 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     }
 }
 
+static void bm_ucsi_log_partner_pdos(BM_CLIENT *cli, const uint8_t *message_in, uint32_t cci) {
+    uint32_t count = ((cci >> 8) & 0xFFU) / 4U;
+    if (count > 4U) count = 4U;
+    cli->ucsi_partner_pdo_count = (uint8_t)count;
+    char line[256];
+    uint32_t used = (uint32_t)bm_snprintf(line, sizeof(line),
+        "[UCSI-PD] partner source PDO count=%u", (unsigned)count);
+    if (used >= sizeof(line)) used = sizeof(line) - 1U;
+    for (uint32_t i = 0U; i < count; ++i) {
+        uint32_t pdo = bm_rd_le32(message_in + i * 4U);
+        cli->ucsi_partner_pdos[i] = pdo;
+        uint32_t type = pdo >> 30;
+        uint32_t n = (uint32_t)bm_snprintf(line + used, sizeof(line) - used,
+            " p%u=%08x/%s", (unsigned)(i + 1U), (unsigned)pdo,
+            type == 3U ? (((pdo >> 28) & 3U) == 0U ? "APDO" : "PPS/AVS") :
+            type == 2U ? "battery" : type == 1U ? "variable" : "fixed");
+        if (n >= sizeof(line) - used) { used = sizeof(line) - 1U; break; }
+        used += n;
+    }
+    if (count == 0U) {
+        cli->ucsi_partner_pdos[0] = 0U;
+        bm_log(cli, "[UCSI-PD] partner source PDO list empty or unavailable\r\n");
+    } else {
+        if (used + 2U < sizeof(line)) { line[used++] = '\r'; line[used++] = '\n'; }
+        line[used < sizeof(line) ? used : sizeof(line) - 1U] = 0;
+        bm_log(cli, line);
+    }
+}
+
 static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
     if (cli->ucsi_cmd_had_error) return;
     const uint8_t *mi = cli->ucsi_buf + UCSI_OFF_MESSAGE_IN;
@@ -769,6 +798,8 @@ static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_init_conn_idx, mi, now_ms);
     } else if (cli->ucsi_step == UCSI_STEP_CONN_STATUS) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_active_conn, mi, now_ms);
+    } else if (cli->ucsi_step == UCSI_STEP_GET_PDOS) {
+        bm_ucsi_log_partner_pdos(cli, mi, cli->ucsi_last_cci);
     }
 }
 
@@ -868,6 +899,21 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
                               UCSI_CCI_ACK_COMPLETE, 0, now_ms);
             return;
         }
+        if (!cli->ucsi_cmd_had_error && cli->ucsi_connected &&
+            cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
+            (cli->ucsi_features & UCSI_CAP_PDO_DETAILS) != 0U &&
+            cli->ucsi_version >= 0x0200U && cli->ucsi_pdos_read_gen != cli->ucsi_conn_gen) {
+            cli->ucsi_pdos_read_gen = cli->ucsi_conn_gen;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_PDOS,
+                UCSI_CMD_GET_PDOS | ((uint64_t)cli->ucsi_active_conn << 16) |
+                (1ULL << 23) | (3ULL << 32) | (1ULL << 34),
+                UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            return;
+        }
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+
+    case UCSI_STEP_GET_PDOS:
         cli->ucsi_step = UCSI_STEP_READY;
         return;
 

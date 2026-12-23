@@ -54,6 +54,7 @@ extern "C" {
 #define UCSI_CMD_GET_CAPABILITY         0x06ULL
 #define UCSI_CMD_GET_CONNECTOR_CAP      0x07ULL
 #define UCSI_CMD_SET_UOR                0x09ULL
+#define UCSI_CMD_GET_PDOS               0x10ULL
 #define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
 #define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
 
@@ -272,6 +273,7 @@ typedef enum _BM_UCSI_STEP {
     UCSI_STEP_READY,
     UCSI_STEP_IND_READ,
     UCSI_STEP_CONN_STATUS,
+    UCSI_STEP_GET_PDOS,
     UCSI_STEP_ACK_CI,
     UCSI_STEP_SET_UOR,
     UCSI_STEP_ACK_STALE_CC,
@@ -440,6 +442,9 @@ typedef struct _BM_CLIENT {
     uint8_t   ucsi_partner_flags;
     uint8_t   ucsi_partner_type;
     uint32_t  ucsi_conn_gen;
+    uint32_t  ucsi_pdos_read_gen;
+    uint32_t  ucsi_partner_pdos[4];
+    uint8_t   ucsi_partner_pdo_count;
     int       ucsi_data_host_requested;
     int       ucsi_data_host_sent;
     int       ucsi_data_host_error;

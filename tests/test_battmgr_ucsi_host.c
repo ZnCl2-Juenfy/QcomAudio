@@ -510,6 +510,15 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 m->conn_status &= 0xFFFF0000U; /* clear status-change bits on read */
             }
             m->cci = UCSI_CCI_COMMAND_COMPLETE | (9U << 8);
+        } else if (cmd_id == UCSI_CMD_GET_PDOS) {
+            assert((ctrl & (1ULL << 23)) != 0U); /* partner PDOs */
+            assert((ctrl & (1ULL << 34)) != 0U); /* source PDOs */
+            assert(((ctrl >> 32) & 3U) == 3U);   /* request four entries */
+            m->awaiting_ack = 1;
+            memset(m->msg_in, 0, sizeof(m->msg_in));
+            wr_le32(m->msg_in + 0, 0x0001912cU); /* fixed 5 V / 3 A */
+            wr_le32(m->msg_in + 4, 0xC0DC213CU); /* APDO, PPS range */
+            m->cci = UCSI_CCI_COMMAND_COMPLETE | (8U << 8);
         } else if (cmd_id == UCSI_CMD_SET_UOR) {
             assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
             m->set_uor_count++;
@@ -717,6 +726,9 @@ static void test_mipps_120w_full_ordering_and_concurrent_ucsi(void) {
         pump_reactor(&cli, &m, &snap, 6000ULL, NULL);
         assert(m.strict_ack_violation == 0);
         assert(m.pdo2_read_count >= 1U);
+        assert(cli.ucsi_partner_pdo_count == 2U);
+        assert(cli.ucsi_partner_pdos[0] == 0x0001912cU);
+        assert((cli.ucsi_partner_pdos[1] >> 30) == 3U); /* PPS/APDO advertised */
         assert(m.set_uor_count == 1);
         assert(m.svid_read_count >= 1U);
         /* Verify SVID read waited at least 200ms after SET_UOR Host swap! */
