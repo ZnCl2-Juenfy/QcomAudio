@@ -9,6 +9,9 @@
  *   - Host SDP/CDP ICL policy (never overrides PD/PPS even when UsbType==1 & RealType==6)
  *   - Stale snapshot retention on single-property timeout/error & keyboard plugin coalescing
  */
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -59,6 +62,11 @@ typedef struct MockEnv {
     uint32_t cci;
     uint8_t  msg_in[32];
     uint32_t conn_status;
+    uint16_t local_pd, status_pd;
+    uint32_t rdo;
+    int zero_features, reject_pdos, bad_pdo_length, get_pdos_count;
+    uint8_t pdo_count, cap_len, status_len;
+    uint32_t pdos[7];
     int      awaiting_ack;
     int      pending_conn_change;
     int      raise_conn_change_on_ntfy2;
@@ -495,8 +503,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             memset(m->msg_in, 0, sizeof(m->msg_in));
             wr_le32(m->msg_in + 0, 0x00004146U);
             m->msg_in[4] = 1U;
-            wr_le16(m->msg_in + 5, (uint16_t)(UCSI_CAP_PDO_DETAILS | UCSI_CAP_ALT_MODE_DETAILS));
-            m->cci = UCSI_CCI_COMMAND_COMPLETE | (16U << 8);
+            if (!m->zero_features) wr_le16(m->msg_in + 5, (uint16_t)(UCSI_CAP_PDO_DETAILS | UCSI_CAP_ALT_MODE_DETAILS));
+            wr_le16(m->msg_in + 12, m->local_pd);
+            m->cci = UCSI_CCI_COMMAND_COMPLETE | ((m->cap_len ? m->cap_len : 16U) << 8);
         } else if (cmd_id == UCSI_CMD_GET_CONNECTOR_CAP) {
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
@@ -506,19 +515,26 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
             wr_le32(m->msg_in + 0, m->conn_status);
+            wr_le32(m->msg_in + 4, m->rdo);
+            wr_le32(m->msg_in + 8, ((uint32_t)m->status_pd << 6) | 0x3fU);
             if (!m->keep_conn_change_until_ack) {
                 m->conn_status &= 0xFFFF0000U; /* clear status-change bits on read */
             }
-            m->cci = UCSI_CCI_COMMAND_COMPLETE | (9U << 8);
+            m->cci = UCSI_CCI_COMMAND_COMPLETE | ((m->status_len ? m->status_len : 9U) << 8);
         } else if (cmd_id == UCSI_CMD_GET_PDOS) {
-            assert((ctrl & (1ULL << 23)) != 0U); /* partner PDOs */
-            assert((ctrl & (1ULL << 34)) != 0U); /* source PDOs */
-            assert(((ctrl >> 32) & 3U) == 3U);   /* request four entries */
+            uint32_t offset = (uint32_t)(ctrl >> 24) & 0xffU;
+            assert(ctrl == (offset ? 0x604810010ULL : 0x700810010ULL));
+            assert(!m->pending_conn_change);
+            m->get_pdos_count++;
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
-            wr_le32(m->msg_in + 0, 0x0001912cU); /* fixed 5 V / 3 A */
-            wr_le32(m->msg_in + 4, 0xC0DC213CU); /* APDO, PPS range */
-            m->cci = UCSI_CCI_COMMAND_COMPLETE | (8U << 8);
+            uint32_t count = 0;
+            while (count < 4U && offset + count < m->pdo_count) {
+                wr_le32(m->msg_in + count * 4U, m->pdos[offset + count]);
+                count++;
+            }
+            m->cci = UCSI_CCI_COMMAND_COMPLETE | ((m->bad_pdo_length ? 7U : count * 4U) << 8);
+            if (m->reject_pdos) m->cci = UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_NOT_SUPPORTED;
         } else if (cmd_id == UCSI_CMD_SET_UOR) {
             assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
             m->set_uor_count++;
@@ -695,6 +711,9 @@ static void test_mipps_120w_full_ordering_and_concurrent_ucsi(void) {
         m.adapter_id = 0x01020304U;
         m.fail_reverse_auth = fail_rev;
         m.inject_ind_on_vdm4 = 1;                  /* Inject UCSI connector change right during VDM4! */
+        m.pdo_count = 2U;
+        m.pdos[0] = 0x0001912cU;
+        m.pdos[1] = 0xC0DC213CU;
 
         BM_IO_OPS ops;
         init_ops(&ops, &m);
@@ -1308,7 +1327,67 @@ static void test_power_poll_caps_and_adaptive_pump_timer(void) {
     assert(cli.ucsi_ind_pending == 1);
 }
 
+static void test_partner_source_pdos(void) {
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        m.version = scenario == 1 || scenario == 3 || scenario == 5 ? 0x0200U : 0x0110U;
+        m.buf_len = m.version == 0x0110U ? 48U : 528U;
+        m.zero_features = scenario != 1 && scenario != 3;
+        m.local_pd = 0x0300U;
+        m.status_pd = 0x0200U;
+        m.status_len = scenario == 1 ? 11U : 9U;
+        m.cap_len = scenario == 3 ? 12U : 16U;
+        m.reject_pdos = scenario == 2;
+        m.bad_pdo_length = scenario == 3;
+        m.pdo_count = 7U;
+        m.pdos[0] = 0x1912cU;
+        m.pdos[1] = (180U << 10) | 300U;
+        m.pdos[2] = (240U << 10) | 300U;
+        m.pdos[3] = (300U << 10) | 300U;
+        m.pdos[4] = (400U << 10) | 450U;
+        m.pdos[5] = 0xC0DC213CU;
+        m.pdos[6] = 0xC1A42164U;
+        m.rdo = (5U << 28) | (150U << 10) | 150U;
+        m.fg_auth[0] = m.fg_auth[1] = 1U;
+        m.usb_online = 1U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, scenario == 4, 1, UCSI_PARTNER_UFP, 0);
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(cli.ucsi_local_pd_version == (scenario == 3 ? 0U : 0x0300U));
+        assert(cli.ucsi_status_pd_version == (scenario == 1 ? 0x0200U : 0U));
+        assert(cli.ucsi_rdo == (scenario == 4 ? 0U : m.rdo));
+        assert(m.get_pdos_count == (scenario < 2 ? 2 : scenario < 4 ? 1 : 0));
+        assert(cli.ucsi_partner_pdo_count == (scenario < 2 ? 7U : 0U));
+        if (scenario < 2) assert(!memcmp(cli.ucsi_partner_pdos, m.pdos, sizeof(m.pdos)));
+        assert(cli.ucsi_pdos_unsupported == (scenario == 2));
+        assert(cli.ucsi_step == UCSI_STEP_READY && !m.awaiting_ack);
+        /* The dock can stay plugged in while the charger changes. */
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, UCSI_CONSTAT_CHANGE_PDOS);
+        m.pdo_count = 1U;
+        m.rdo = 1U << 28;
+        m.pending_conn_change = 1;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(cli.ucsi_partner_pdo_count == ((scenario < 2 || scenario == 4) ? 1U : 0U));
+        assert(cli.ucsi_partner_pdos[4] == 0U);
+        if (scenario == 2) assert(m.get_pdos_count == 1);
+        m.conn_status = UCSI_CONSTAT_CHANGE_CONNECT;
+        m.pending_conn_change = 1;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(!cli.ucsi_partner_pdo_count && !cli.ucsi_partner_pdos[0] && !cli.ucsi_rdo);
+        assert(!cli.ucsi_status_pd_version && !cli.ucsi_connected && !m.icl_write_count);
+        assert(!m.strict_ack_violation && !m.buf_len_violation && !m.awaiting_ack);
+    }
+}
+
 int main(void) {
+    test_partner_source_pdos();
     test_ucsi_strict_654_and_no_pan_en();
     test_mipps_120w_full_ordering_and_concurrent_ucsi();
     test_pdo2_zero_and_non_xiaomi_svid_guards();
@@ -1319,6 +1398,6 @@ int main(void) {
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
     test_power_poll_caps_and_adaptive_pump_timer();
-    printf("PASS: test_battmgr_ucsi_host (All 10 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 + FG1/UCSI Delay + Power Poll/Pump Policy)\n");
+    printf("PASS: test_battmgr_ucsi_host (11 suites including partner PD discovery)\n");
     return 0;
 }

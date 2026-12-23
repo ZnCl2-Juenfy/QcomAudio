@@ -58,6 +58,12 @@ extern "C" {
 #define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
 #define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
 
+/* GET_PDOS returns up to four source objects per command, seven per SPR list. */
+#define UCSI_MAX_SOURCE_PDOS            7U
+#define UCSI_GET_PARTNER_SRC_PDOS(conn, offset, count) \
+    (UCSI_CMD_GET_PDOS | ((uint64_t)(conn) << 16) | (1ULL << 23) | \
+     ((uint64_t)(offset) << 24) | ((uint64_t)((count) - 1U) << 32) | (1ULL << 34))
+
 /* UCSI SET_UOR (Section 6.5.9): Connector[22:16], Role[25:23] (DFP=bit23, UFP=bit24, Accept=bit25) */
 #define UCSI_UOR_DFP                    (1ULL << 23)
 #define UCSI_UOR_UFP                    (1ULL << 24)
@@ -79,6 +85,8 @@ extern "C" {
 
 /* UCSI GET_CONNECTOR_STATUS fields (UCSI Table 6-39) */
 #define UCSI_CONSTAT_CHANGE_CONNECT     (1U << 14)
+#define UCSI_CONSTAT_CHANGE_PDOS        (1U << 5)
+#define UCSI_CONSTAT_PD_RESET           (1U << 7)
 #define UCSI_PWR_OPMODE_NONE            0U
 #define UCSI_PWR_OPMODE_DEFAULT         1U
 #define UCSI_PWR_OPMODE_BC              2U
@@ -441,10 +449,17 @@ typedef struct _BM_CLIENT {
     uint8_t   ucsi_power_dir;
     uint8_t   ucsi_partner_flags;
     uint8_t   ucsi_partner_type;
+    uint16_t  ucsi_local_pd_version;
+    uint16_t  ucsi_status_pd_version;
+    uint32_t  ucsi_rdo;
     uint32_t  ucsi_conn_gen;
-    uint32_t  ucsi_pdos_read_gen;
-    uint32_t  ucsi_partner_pdos[4];
+    uint32_t  ucsi_partner_pdos[UCSI_MAX_SOURCE_PDOS];
     uint8_t   ucsi_partner_pdo_count;
+    uint8_t   ucsi_pdos_pending;
+    uint8_t   ucsi_pdos_unsupported;
+    uint8_t   pd_sample_dirty;
+    uint8_t   pd_fresh;
+    uint8_t   pd_refresh_mask;
     int       ucsi_data_host_requested;
     int       ucsi_data_host_sent;
     int       ucsi_data_host_error;
@@ -546,6 +561,15 @@ typedef struct _BM_CLIENT {
     /* Working snapshot accumulated across non-blocking property reads */
     WINSHENG_BATTMGR_SNAPSHOT work_snap;
 } BM_CLIENT;
+
+/* QcomAudio\PdTelemetry\SampleV1. All fields little-endian, time in 100 ns. */
+typedef struct _BM_PD_SAMPLE {
+    uint64_t interrupt_time;
+    uint32_t ready, ucsi_version, local_pd, status_pd, connector_status, rdo;
+    uint32_t count, unsupported, online, real_type, adapter_type, mv, ma, pdo2, apdo_max;
+    uint32_t pdos[UCSI_MAX_SOURCE_PDOS];
+} BM_PD_SAMPLE;
+void bm_pd_sample(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE *out);
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 
