@@ -1365,6 +1365,12 @@ static void test_partner_source_pdos(void) {
         assert(cli.ucsi_partner_pdo_count == (scenario < 2 ? 7U : 0U));
         if (scenario < 2) assert(!memcmp(cli.ucsi_partner_pdos, m.pdos, sizeof(m.pdos)));
         assert(cli.ucsi_pdos_unsupported == (scenario == 2));
+        BM_PD_SAMPLE report;
+        bm_pd_sample(&cli, 1234U, &report);
+        assert(sizeof(report) == 96U && report.interrupt_time == 1234U && report.ready);
+        assert(report.count == cli.ucsi_partner_pdo_count && report.rdo == cli.ucsi_rdo);
+        assert(report.local_pd == cli.ucsi_local_pd_version && report.status_pd == cli.ucsi_status_pd_version);
+        assert(report.pdos[4] == (scenario < 2 ? m.pdos[4] : 0U));
         assert(cli.ucsi_step == UCSI_STEP_READY && !m.awaiting_ack);
         /* The dock can stay plugged in while the charger changes. */
         m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, UCSI_CONSTAT_CHANGE_PDOS);
@@ -1382,6 +1388,8 @@ static void test_partner_source_pdos(void) {
         pump_reactor(&cli, &m, &snap, 500ULL, NULL);
         assert(!cli.ucsi_partner_pdo_count && !cli.ucsi_partner_pdos[0] && !cli.ucsi_rdo);
         assert(!cli.ucsi_status_pd_version && !cli.ucsi_connected && !m.icl_write_count);
+        bm_pd_sample(&cli, 5000U, &report);
+        assert(!report.count && !report.rdo && !report.online && !report.pdos[0] && !report.mv);
         assert(!m.strict_ack_violation && !m.buf_len_violation && !m.awaiting_ack);
     }
 }

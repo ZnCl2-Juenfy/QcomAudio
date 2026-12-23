@@ -5907,6 +5907,26 @@ static void BmIoPenSample(uint32_t valid, const uint32_t raw[7]) {
     }
 }
 
+/* Single volatile value, independent of the size-limited diagnostic log. */
+static void BmIoPdSample(const BM_CLIENT *cli) {
+    UNICODE_STRING path, value;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    BM_PD_SAMPLE sample;
+    C_ASSERT(sizeof(BM_PD_SAMPLE) == 96);
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\PdTelemetry");
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL))) return;
+    RtlInitUnicodeString(&value, L"SampleV1");
+    if (cli) {
+        bm_pd_sample(cli, KeQueryInterruptTime(), &sample);
+        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample, sizeof(sample));
+    } else {
+        (void)ZwDeleteValueKey(key, &value);
+    }
+    ZwClose(key);
+}
+
 static void BmIoLogLine(void *ctx, const char *line) {
     UNREFERENCED_PARAMETER(ctx);
     if (line) {
@@ -6222,6 +6242,10 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             }
             int snapUpdated = 0;
             waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
+            if (snapUpdated || cli.pd_sample_dirty) {
+                cli.pd_sample_dirty = 0U;
+                BmIoPdSample(&cli);
+            }
 
             if (snapUpdated) {
                 PublishBattSnapshot(Hw, &snap);
@@ -6404,6 +6428,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         (void)KeWaitForMultipleObjects(3U, waitObjs, WaitAny, Executive, KernelMode, FALSE, &waitTo, NULL);
     }
 
+    BmIoPdSample(NULL);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

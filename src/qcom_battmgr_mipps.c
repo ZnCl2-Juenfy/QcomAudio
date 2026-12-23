@@ -784,6 +784,33 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     }
 }
 
+void bm_pd_sample(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE *out) {
+    const WINSHENG_BATTMGR_SNAPSHOT *snap = &cli->work_snap;
+    memset(out, 0, sizeof(*out));
+    out->interrupt_time = stamp;
+    out->ready = cli->ucsi_ready;
+    out->ucsi_version = cli->ucsi_version;
+    out->local_pd = cli->ucsi_local_pd_version;
+    if (cli->ucsi_ready) {
+        out->connector_status = cli->ucsi_last_conn_stat;
+        if (!cli->ucsi_connected || cli->ucsi_power_dir) return;
+        out->status_pd = cli->ucsi_status_pd_version;
+        out->rdo = cli->ucsi_rdo;
+        out->count = cli->ucsi_partner_pdo_count;
+        out->unsupported = cli->ucsi_pdos_unsupported;
+        memcpy(out->pdos, cli->ucsi_partner_pdos, out->count * sizeof(uint32_t));
+    }
+    /* Only use properties received in the last completed poll for this cable. */
+    if (cli->refresh_active || !(cli->pd_fresh & 1U) || !snap->UsbOnline) return;
+    out->online = 1U;
+    if (cli->pd_fresh & 2U) out->adapter_type = snap->UsbAdapType;
+    if (cli->pd_fresh & 4U) out->mv = snap->UsbVoltageMv;
+    if (cli->pd_fresh & 8U) out->ma = snap->UsbCurrentMa;
+    if (cli->pd_fresh & 16U) out->real_type = snap->RealType;
+    if (cli->pd_fresh & 32U) out->pdo2 = snap->Pdo2;
+    if (cli->pd_fresh & 64U) out->apdo_max = snap->ApdoMax;
+}
+
 static void bm_ucsi_read_partner_pdos(BM_CLIENT *cli, const uint8_t *mi) {
     uint32_t length = UCSI_CCI_LENGTH(cli->ucsi_last_cci);
     uint32_t offset = cli->ucsi_partner_pdo_count;
