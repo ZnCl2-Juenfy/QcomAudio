@@ -189,6 +189,9 @@ extern "C" {
 #define BM_USB_ADAP_TYPE                7U
 #define BM_USB_MOISTURE_DET_EN          8U
 #define BM_USB_MOISTURE_DET_STS         9U
+#define BM_USB_TEMP                     10U
+#define BM_USB_REAL_TYPE                11U
+#define BM_USB_TYPEC_COMPLIANT          12U
 
 /* Xiaomi vendor properties (BATTMGR_XM_PROPERTY_GET/SET 0x50/0x51) */
 #define XM_BATT_VERIFY_DIGEST           0x01U
@@ -302,6 +305,7 @@ typedef enum _BM_UCSI_SUB {
     UCSI_SUB_POLL_CANCEL,
     UCSI_SUB_WAIT_CANCEL_ACK_WRITE,
     UCSI_SUB_POLL_CANCEL_ACK,
+    UCSI_SUB_POLL_PDO_SYNC,
     UCSI_SUB_WAIT_READ
 } BM_UCSI_SUB;
 
@@ -471,9 +475,14 @@ typedef struct _BM_CLIENT {
     uint8_t   ucsi_pdo_retries[2];
     uint64_t  ucsi_pdo_retry_at_ms[2];
     uint32_t  ucsi_pdo_cmd_cci;
+    uint8_t   ucsi_pdo_page[16]; /* MESSAGE_IN is overwritten by ACK reads */
+    uint8_t   ucsi_pdo_sync_tries;
     uint8_t   pd_sample_dirty;
     uint16_t  pd_fresh;
     uint16_t  pd_refresh_mask;
+    uint32_t  usb_real_type, usb_voltage_max_mv, usb_temp_raw, usb_typec_compliant;
+    uint8_t   pd_recheck_pending, pd_rechecks;
+    uint64_t  pd_mismatch_since_ms;
     int       ucsi_data_host_requested;
     int       ucsi_data_host_sent;
     int       ucsi_data_host_error;
@@ -596,6 +605,20 @@ typedef struct _BM_PD_SAMPLE_V2 {
     uint32_t sink_pdos[UCSI_MAX_SOURCE_PDOS];
 } BM_PD_SAMPLE_V2;
 void bm_pd_sample_v2(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V2 *out);
+
+/* The six high freshness bits map to V3 valid bits 0..5 in wire order. */
+#define BM_PD_USB_REAL_FRESH     (1U << 9)
+#define BM_PD_VOLT_MAX_FRESH     (1U << 10)
+#define BM_PD_USB_TYPE_FRESH     (1U << 11)
+#define BM_PD_COMPLIANT_FRESH    (1U << 12)
+#define BM_PD_USB_TEMP_FRESH     (1U << 13)
+#define BM_PD_MOISTURE_FRESH     (1U << 14)
+typedef struct _BM_PD_SAMPLE_V3 {
+    BM_PD_SAMPLE_V2 v2;
+    uint32_t valid, usb_real_type, voltage_max_mv, usb_type, typec_compliant;
+    uint32_t usb_temp_raw, moisture_raw, rechecks;
+} BM_PD_SAMPLE_V3;
+void bm_pd_sample_v3(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V3 *out);
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 

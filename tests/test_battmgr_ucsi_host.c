@@ -69,6 +69,9 @@ typedef struct MockEnv {
     uint32_t pdos[7];
     uint32_t sink_pdos[7], usb_max_ua;
     int sink_count, sink_reads, reject_sink, bad_sink_page, drop_sink, fail_sink_send, reject_source_page2, drop_source;
+    uint64_t pdo_sent_ms[2][8];
+    int pdo_errors[2], busy_pdo_once, fail_page2_ack, drop_page2_ack_resp, drop_source_write_resp;
+    int display_off;
     int      awaiting_ack;
     int      pending_conn_change;
     int      raise_conn_change_on_ntfy2;
@@ -141,6 +144,7 @@ typedef struct MockEnv {
     int      batt_curr_override_en;
     int32_t  batt_curr_override_ua;
     uint32_t usb_volt_override_uv;
+    uint32_t usb_volt_max_uv, usb_real_type, usb_temp_raw, usb_compliant, usb_moisture;
     uint32_t usb_curr_override_ua;
     uint32_t batt_health;
     uint32_t batt_soh;
@@ -337,6 +341,11 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             if (prop == BM_USB_ONLINE) val = m->usb_online;
             else if (prop == BM_USB_TYPE) val = m->usb_type;
             else if (prop == BM_USB_ADAP_TYPE) val = m->usb_adap_type;
+            else if (prop == BM_USB_REAL_TYPE) val = m->usb_real_type;
+            else if (prop == BM_USB_VOLT_MAX) val = m->usb_volt_max_uv;
+            else if (prop == BM_USB_TEMP) val = m->usb_temp_raw;
+            else if (prop == BM_USB_TYPEC_COMPLIANT) val = m->usb_compliant;
+            else if (prop == BM_USB_MOISTURE_DET_STS) val = m->usb_moisture;
             else if (prop == BM_USB_VOLT_NOW) {
                 val = m->usb_volt_override_uv ? m->usb_volt_override_uv : (m->usb_online ? 5000000U : 0U);
             }
@@ -490,6 +499,10 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             m->awaiting_ack = 0;
             m->pending_conn_change = 0;
             m->cci = UCSI_CCI_RESET_COMPLETE;
+        } else if (cmd_id == UCSI_CMD_CANCEL) {
+            assert(m->cci == UCSI_CCI_BUSY);
+            m->awaiting_ack = 1;
+            m->cci = UCSI_CCI_CANCEL_COMPLETE;
         } else if (cmd_id == UCSI_CMD_ACK_CC_CI) {
             int ack_ci = (ctrl & UCSI_ACK_CONNECTOR_CHANGE) ? 1 : 0;
             int ack_cc = (ctrl & UCSI_ACK_COMMAND_COMPLETE) ? 1 : 0;
@@ -499,9 +512,18 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 m->strict_ack_violation = 1;
                 m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
             } else if (ack_cc) {
+                if (m->fail_page2_ack && m->get_pdos_count == 2) {
+                    m->fail_page2_ack = 0;
+                    return -1;
+                }
                 m->ack_cc_count++;
                 m->awaiting_ack = 0;
                 m->cci = UCSI_CCI_ACK_COMPLETE;
+                memset(m->msg_in, 0, sizeof(m->msg_in));
+                if (m->drop_page2_ack_resp && m->get_pdos_count == 2) {
+                    m->drop_page2_ack_resp = 0;
+                    return 0;
+                }
             } else {
                 m->ack_ci_count++;
                 m->pending_conn_change = 0;
@@ -543,6 +565,8 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         } else if (cmd_id == UCSI_CMD_GET_PDOS) {
             uint32_t offset = (uint32_t)(ctrl >> 24) & 0xffU;
             int sink = !(ctrl & (1ULL << 23));
+            int index = sink ? m->sink_reads : m->get_pdos_count;
+            if (index < 8) m->pdo_sent_ms[sink][index] = m->now_ms;
             if (sink) {
                 assert(ctrl == (offset ? 0x204010010ULL : 0x300010010ULL));
                 m->sink_reads++;
@@ -566,6 +590,18 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             m->cci = UCSI_CCI_COMMAND_COMPLETE | ((malformed ? 7U : count * 4U) << 8);
             if (sink ? m->reject_sink : (m->reject_pdos || (offset && m->reject_source_page2)))
                 m->cci = UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_NOT_SUPPORTED;
+            if (m->pdo_errors[sink]) {
+                --m->pdo_errors[sink];
+                m->cci = UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_ERROR;
+            }
+            if (m->busy_pdo_once) {
+                m->busy_pdo_once = m->awaiting_ack = 0;
+                m->cci = UCSI_CCI_BUSY;
+            }
+            if (!sink && m->drop_source_write_resp) {
+                m->drop_source_write_resp = 0;
+                return 0;
+            }
         } else if (cmd_id == UCSI_CMD_SET_UOR) {
             assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
             m->set_uor_count++;
@@ -615,7 +651,7 @@ static void pump_reactor(BM_CLIENT *cli, MockEnv *m, WINSHENG_BATTMGR_SNAPSHOT *
             bm_reactor_on_packet(cli, pkt, n, m->now_ms);
         }
         int upd = 0;
-        uint32_t w = bm_reactor_tick(cli, snap, m->now_ms, 0, &upd);
+        uint32_t w = bm_reactor_tick(cli, snap, m->now_ms, m->display_off, &upd);
         if (upd && snap_updates) (*snap_updates)++;
         if (m->rx_head != m->rx_tail) continue;
         if (m->now_ms >= end_ms) break;
@@ -1461,6 +1497,74 @@ static void test_partner_source_pdos(void) {
     }
 }
 
+static void test_pd_recovery(void) {
+    for (int i = 0; i < 8; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        BM_PD_SAMPLE_V2 report;
+        m.display_off = 1;
+        m.version = 0x0110U;
+        m.zero_features = 1;
+        m.fg_auth[0] = m.fg_auth[1] = m.usb_online = 1U;
+        m.usb_adap_type = m.real_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, 0);
+        m.pdo_count = 7U;
+        m.sink_count = 1;
+        m.sink_pdos[0] = 0x1912cU;
+        for (unsigned j = 0; j < 7; ++j) m.pdos[j] = ((100U + j * 50U) << 10) | 300U;
+        if (i == 0 || i == 5) m.pdo_errors[0] = m.pdo_errors[1] = 1;
+        if (i == 1) m.pdo_errors[1] = 3;
+        m.fail_page2_ack = i == 2;
+        m.drop_page2_ack_resp = i == 3;
+        m.busy_pdo_once = i == 4;
+        m.drop_source_write_resp = i == 6;
+        if (i == 7) m.pdos[5] = 0U; /* Invalid second page must not leak PDO5. */
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        if (i == 2 || i == 3) {
+            bm_pd_sample_v2(&cli, 100U, &report);
+            assert(!report.source_complete && report.v1.count == 4U && !report.v1.pdos[4]);
+        }
+        if (i == 5) {
+            assert(cli.ucsi_pdo_query_failed == 3U);
+            m.pending_conn_change = 1;
+            m.conn_status = UCSI_CONSTAT_CHANGE_CONNECT;
+            mock_push_ucsi_ind(&m);
+            pump_reactor(&cli, &m, &snap, 50ULL, NULL);
+            assert(!cli.ucsi_pdo_query_failed && !cli.ucsi_pdo_retries[0] && !cli.ucsi_pdo_retries[1]);
+            m.pending_conn_change = 1;
+            m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, UCSI_CONSTAT_CHANGE_CONNECT);
+            mock_push_ucsi_ind(&m);
+        }
+        pump_reactor(&cli, &m, &snap, 3000ULL, NULL);
+        bm_pd_sample_v2(&cli, m.now_ms, &report);
+        assert(!m.awaiting_ack && !m.strict_ack_violation && !m.icl_write_count);
+        assert(cli.ucsi_step == UCSI_STEP_READY && !cli.ucsi_pdo_query_failed);
+        assert(m.get_pdos_count == ((i == 1 || i == 7) ? 2 : 3));
+        assert(m.sink_reads == (i == 1 ? 4 : (i == 0 || i == 5) ? 2 : 1));
+        assert(report.sink_state == BM_PDOS_COMPLETE && report.sink_count == 1U);
+        assert(report.sink_pdos[0] == m.sink_pdos[0]);
+        if (i == 7) {
+            assert(!report.source_complete && report.v1.count == 4U && !report.v1.pdos[4]);
+        } else {
+            assert(report.source_complete && report.v1.count == 7U);
+            assert(!memcmp(report.v1.pdos, m.pdos, sizeof(m.pdos)));
+        }
+        if (i == 0 || i == 1) {
+            assert(m.pdo_sent_ms[1][1] - m.pdo_sent_ms[1][0] == 250ULL);
+            if (i == 0) assert(m.pdo_sent_ms[0][1] - m.pdo_sent_ms[0][0] == 250ULL);
+            if (i == 1) {
+                assert(m.pdo_sent_ms[1][2] - m.pdo_sent_ms[1][1] == 500ULL);
+                assert(m.pdo_sent_ms[1][3] - m.pdo_sent_ms[1][2] == 1000ULL);
+            }
+        }
+    }
+}
+
 static void test_pd_sink_and_limits(void) {
     for (int i = 0; i < 11; ++i) {
         MockEnv m = {0};
@@ -1494,28 +1598,33 @@ static void test_pd_sink_and_limits(void) {
         init_ops(&ops, &m);
         bm_client_init(&cli, &ops);
         bm_reactor_start(&cli, 0);
-        pump_reactor(&cli, &m, &snap, 2000ULL, NULL);
+        pump_reactor(&cli, &m, &snap, (i == 4 || i == 10) ? 8000ULL : 2000ULL, NULL);
         bm_pd_sample_v2(&cli, 1234U, &report);
         assert(sizeof(report) == 152U && report.v1.interrupt_time == 1234U);
         assert(report.v1.rdo == m.rdo);
         if (m.drop_source) {
-            assert(!report.v1.count && !report.source_complete && m.get_pdos_count == 1 && !m.sink_reads);
+            assert(!report.v1.count && !report.source_complete && m.get_pdos_count == 4 && m.sink_reads == 2);
         } else {
             assert(report.v1.count == 4U && report.source_complete == (i != 6));
             /* A transport send failure is retried three times after the
              * initial attempt.  NOT_SUPPORTED and malformed pages remain
              * terminal and must not spin the state machine. */
-            int expected_source_reads = i == 6 ? 5 : 2;
-            int expected_sink_reads = i == 5 ? 4 :
+            int expected_source_reads = 2;
+            int expected_sink_reads = i == 4 || i == 5 ? 4 :
                 ((i == 0 || i == 3 || i == 6 || i == 8) ? 2 : 1);
             assert(m.get_pdos_count == expected_source_reads && m.sink_reads == expected_sink_reads);
         }
-        if (i == 0 || i == 6 || i == 8) {
+        if (i == 0 || i == 6 || i == 8 || i == 10) {
             assert(report.sink_state == BM_PDOS_COMPLETE && report.sink_count == (uint32_t)m.sink_count);
             assert(!memcmp(report.sink_pdos, m.sink_pdos, report.sink_count * 4U));
         } else {
             assert(report.sink_state == (i == 1 ? BM_PDOS_UNSUPPORTED : BM_PDOS_FAILED));
             assert(!report.sink_count && !report.sink_pdos[0]);
+        }
+        assert(!cli.ucsi_pdo_query_failed);
+        if (m.fail_sink_send) {
+            for (int j = 0; j < 3; ++j)
+                assert(m.pdo_sent_ms[1][j + 1] - m.pdo_sent_ms[1][j] == (250ULL << j));
         }
         assert(report.current_valid == 3U && report.current_max_ma == 1880 && report.input_limit_ma == 1400);
         assert(!m.strict_ack_violation && !m.awaiting_ack && !m.icl_write_count && cli.ucsi_step == UCSI_STEP_READY);
@@ -1535,10 +1644,96 @@ static void test_pd_sink_and_limits(void) {
         bm_pd_sample_v2(&cli, 3456U, &report);
         assert(!report.sink_count && !report.source_complete && !report.current_valid && !report.v1.rdo);
         assert(report.sink_state == BM_PDOS_UNKNOWN && !report.sink_pdos[0] && !report.v1.count);
+        if (i == 6) {
+            /* A charger rejecting a continuation must not disable the next charger. */
+            m.pending_conn_change = 1;
+            m.reject_source_page2 = 0;
+            m.pdo_count = 7U;
+            m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, 0);
+            mock_push_ucsi_ind(&m);
+            pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+            bm_pd_sample_v2(&cli, 4000U, &report);
+            assert(report.source_complete && report.v1.count == 7U && m.get_pdos_count == 4);
+            assert(!m.awaiting_ack && !m.strict_ack_violation);
+        }
+    }
+}
+
+static void test_pd_contract_rechecks(void) {
+    for (int i = 0; i < 8; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        BM_PD_SAMPLE_V3 report;
+        int legacy = i >= 3;
+        m.version = 0x0110U;
+        m.zero_features = 1;
+        m.fg_auth[0] = m.fg_auth[1] = m.usb_online = 1U;
+        m.usb_adap_type = m.real_type = m.usb_real_type = (i == 1 || i == 2) ? WINSHENG_USB_TYPE_PD : WINSHENG_USB_TYPE_SDP;
+        m.usb_type = WINSHENG_USB_TYPE_SDP;
+        m.conn_status = make_conn_status(legacy ? UCSI_PWR_OPMODE_DEFAULT : UCSI_PWR_OPMODE_PD,
+                                         1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.pdo_count = 4U;
+        m.pdos[0] = 0x0a01912cU;
+        m.pdos[1] = 0x0002d12cU;
+        m.pdos[2] = 0x0004b12cU;
+        m.pdos[3] = 0x00064145U;
+        m.rdo = 0x230320c8U;
+        m.sink_count = 1;
+        m.sink_pdos[0] = 0x2601912cU;
+        m.usb_ulim_ua = 500000U;
+        m.usb_volt_override_uv = i == 2 ? 8990000U : 4995000U;
+        m.usb_volt_max_uv = 9000000U;
+        m.usb_curr_override_ua = 450000U;
+        m.usb_temp_raw = 310U;
+        m.usb_compliant = 1U;
+        if (i == 4) m.usb_real_type = WINSHENG_USB_TYPE_PD_PPS;
+        if (i == 5) m.usb_moisture = 1U;
+        if (i == 6) m.usb_volt_override_uv = 15000000U;
+        if (i == 7) m.usb_real_type = UINT32_MAX;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 1000ULL, NULL);
+        assert(!m.icl_write_count && !cli.pd_rechecks);
+        if (i == 1) m.rdo = 0x130320c8U; /* New request without a notification. */
+        if (i == 3) {
+            m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+            m.usb_real_type = m.real_type = m.usb_adap_type = WINSHENG_USB_TYPE_PD;
+            m.usb_volt_override_uv = 9000000U;
+        }
+        pump_reactor(&cli, &m, &snap, 35000ULL, NULL);
+        bm_reactor_request_refresh(&cli, 1);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        bm_pd_sample_v3(&cli, m.now_ms, &report);
+        assert(sizeof(report) == 184U && report.v2.v1.interrupt_time == m.now_ms);
+        assert(report.rechecks == ((i == 0 || i == 4) ? 2U : (i == 1 || i == 3) ? 1U : 0U));
+        assert(report.valid == (i == 7 ? 62U : 63U));
+        assert(report.usb_real_type == (i == 7 ? 0U : m.usb_real_type));
+        assert(report.voltage_max_mv == 9000U && report.usb_type == m.usb_type);
+        assert(report.typec_compliant == 1U && report.usb_temp_raw == 310U && report.moisture_raw == m.usb_moisture);
+        if (i <= 3) assert(report.v2.v1.rdo == m.rdo && report.v2.source_complete);
+        assert(!m.icl_write_count && !m.strict_ack_violation && !m.awaiting_ack && !m.set_uor_count);
+        assert(m.reset_count == 1 && !m.ack_ci_count);
+        m.usb_temp_raw = m.usb_compliant = m.usb_volt_max_uv = m.usb_real_type = m.usb_moisture = UINT32_MAX;
+        bm_reactor_request_refresh(&cli, 1);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        bm_pd_sample_v3(&cli, m.now_ms, &report);
+        assert(report.valid == 4U && !report.usb_real_type && !report.voltage_max_mv && !report.usb_temp_raw);
+        m.pending_conn_change = 1;
+        m.conn_status = UCSI_CONSTAT_CHANGE_CONNECT;
+        m.usb_online = 0U;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        bm_pd_sample_v3(&cli, m.now_ms, &report);
+        assert(!report.valid && !report.rechecks && !report.v2.v1.rdo && !report.v2.v1.online);
     }
 }
 
 int main(void) {
+    test_pd_contract_rechecks();
+    test_pd_recovery();
     test_pd_sink_and_limits();
     test_partner_source_pdos();
     test_ucsi_strict_654_and_no_pan_en();
@@ -1552,6 +1747,6 @@ int main(void) {
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
     test_power_poll_caps_and_adaptive_pump_timer();
-    printf("PASS: test_battmgr_ucsi_host (13 suites including PD discovery and ICL retry)\n");
+    printf("PASS: test_battmgr_ucsi_host (15 suites including PD discovery, recovery and ICL retry)\n");
     return 0;
 }
