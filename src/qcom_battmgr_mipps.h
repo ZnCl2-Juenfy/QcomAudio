@@ -88,6 +88,7 @@ extern "C" {
 /* UCSI GET_CONNECTOR_STATUS fields (UCSI Table 6-39) */
 #define UCSI_CONSTAT_CHANGE_CONNECT     (1U << 14)
 #define UCSI_CONSTAT_CHANGE_PDOS        (1U << 5)
+#define UCSI_CONSTAT_CHANGE_POWER_LEVEL (1U << 6)
 #define UCSI_CONSTAT_PD_RESET           (1U << 7)
 #define UCSI_PWR_OPMODE_NONE            0U
 #define UCSI_PWR_OPMODE_DEFAULT         1U
@@ -465,6 +466,11 @@ typedef struct _BM_CLIENT {
     uint8_t   ucsi_sink_pdo_count;
     uint8_t   ucsi_sink_state;
     uint8_t   ucsi_sink_unsupported;
+    /* Read-only discovery retries are independent for the source and sink. */
+    uint8_t   ucsi_pdo_query_failed; /* bit 0 source, bit 1 local sink */
+    uint8_t   ucsi_pdo_retries[2];
+    uint64_t  ucsi_pdo_retry_at_ms[2];
+    uint32_t  ucsi_pdo_cmd_cci;
     uint8_t   pd_sample_dirty;
     uint16_t  pd_fresh;
     uint16_t  pd_refresh_mask;

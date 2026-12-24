@@ -1502,7 +1502,13 @@ static void test_pd_sink_and_limits(void) {
             assert(!report.v1.count && !report.source_complete && m.get_pdos_count == 1 && !m.sink_reads);
         } else {
             assert(report.v1.count == 4U && report.source_complete == (i != 6));
-            assert(m.get_pdos_count == 2 && m.sink_reads == ((i == 0 || i == 3 || i == 6 || i == 8) ? 2 : 1));
+            /* A transport send failure is retried three times after the
+             * initial attempt.  NOT_SUPPORTED and malformed pages remain
+             * terminal and must not spin the state machine. */
+            int expected_source_reads = i == 6 ? 5 : 2;
+            int expected_sink_reads = i == 5 ? 4 :
+                ((i == 0 || i == 3 || i == 6 || i == 8) ? 2 : 1);
+            assert(m.get_pdos_count == expected_source_reads && m.sink_reads == expected_sink_reads);
         }
         if (i == 0 || i == 6 || i == 8) {
             assert(report.sink_state == BM_PDOS_COMPLETE && report.sink_count == (uint32_t)m.sink_count);

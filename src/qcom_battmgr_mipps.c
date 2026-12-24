@@ -46,6 +46,8 @@
 #define BM_SDP_LIMIT_UA             900000U
 #define BM_CDP_LIMIT_UA             1500000U
 #define BM_ICL_MAX_ATTEMPTS         3U
+#define BM_UCSI_PDO_RETRY_MAX       3U
+#define BM_UCSI_PDO_RETRY_DELAY_MS  250ULL
 
 /* ============================================================================
  * Little-Endian / Big-Endian Wire Helpers
@@ -525,12 +527,54 @@ void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
     cli->altmode_ctx          = altmode_ctx;
 }
 
+static int bm_ucsi_is_pdo_step(BM_UCSI_STEP step) {
+    return step == UCSI_STEP_GET_PDOS || step == UCSI_STEP_GET_SINK_PDOS;
+}
+
+static void bm_ucsi_schedule_pdo_retry(BM_CLIENT *cli, BM_UCSI_STEP step,
+                                       uint64_t now_ms) {
+    int sink = step == UCSI_STEP_GET_SINK_PDOS ? 1 : 0;
+    if (!bm_ucsi_is_pdo_step(step)) return;
+    if (sink ? cli->ucsi_sink_unsupported : cli->ucsi_pdos_unsupported) {
+        cli->ucsi_pdo_query_failed &= (uint8_t)~(1U << sink);
+        return;
+    }
+    if (cli->ucsi_pdo_retries[sink] >= BM_UCSI_PDO_RETRY_MAX) {
+        char line[128];
+        bm_snprintf(line, sizeof(line) - 1U,
+                    "[UCSI-PD] %s PDO retry limit reached (cci=0x%08x)\r\n",
+                    sink ? "sink" : "source", (unsigned)cli->ucsi_last_cci);
+        line[sizeof(line) - 1U] = 0;
+        bm_log(cli, line);
+        /* Do not leave an expired retry bit armed.  Otherwise the READY
+         * state would enqueue the same failed discovery forever after the
+         * bounded retry budget is exhausted. */
+        cli->ucsi_pdo_query_failed &= (uint8_t)~(1U << sink);
+        cli->ucsi_pdo_retry_at_ms[sink] = UINT64_MAX;
+        return;
+    }
+    unsigned attempt = (unsigned)cli->ucsi_pdo_retries[sink]++;
+    uint64_t delay = BM_UCSI_PDO_RETRY_DELAY_MS << attempt;
+    cli->ucsi_pdo_retry_at_ms[sink] = now_ms + delay;
+    char line[144];
+    bm_snprintf(line, sizeof(line) - 1U,
+                "[UCSI-PD] %s PDO query retry #%u in %llums (cci=0x%08x)\r\n",
+                sink ? "sink" : "source", attempt + 1U,
+                (unsigned long long)delay, (unsigned)cli->ucsi_last_cci);
+    line[sizeof(line) - 1U] = 0;
+    bm_log(cli, line);
+}
+
 static void bm_reset_pd_lists(BM_CLIENT *cli) {
     cli->ucsi_partner_pdo_count = 0U;
     cli->ucsi_source_complete = 0U;
     cli->ucsi_pdos_pending = 0U;
     cli->ucsi_sink_pdo_count = 0U;
     cli->ucsi_sink_state = BM_PDOS_UNKNOWN;
+    cli->ucsi_pdo_retries[0] = cli->ucsi_pdo_retries[1] = 0U;
+    cli->ucsi_pdo_retry_at_ms[0] = cli->ucsi_pdo_retry_at_ms[1] = 0ULL;
+    cli->ucsi_pdo_query_failed = 0U;
+    cli->ucsi_pdo_cmd_cci = 0U;
     memset(cli->ucsi_partner_pdos, 0, sizeof(cli->ucsi_partner_pdos));
     memset(cli->ucsi_sink_pdos, 0, sizeof(cli->ucsi_sink_pdos));
     cli->pd_sample_dirty = 1U;
@@ -679,9 +723,13 @@ static int bm_ucsi_send_write(BM_CLIENT *cli, uint64_t command, uint64_t now_ms)
 
 static void bm_ucsi_fail_pdos(BM_CLIENT *cli) {
     if (cli->ucsi_step == UCSI_STEP_GET_PDOS) {
+        cli->ucsi_pdo_query_failed |= 1U;
+        cli->ucsi_pdo_cmd_cci = cli->ucsi_last_cci;
         cli->ucsi_pdos_pending = 0U;
         cli->ucsi_source_complete = 0U;
     } else if (cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS) {
+        cli->ucsi_pdo_query_failed |= 2U;
+        cli->ucsi_pdo_cmd_cci = cli->ucsi_last_cci;
         cli->ucsi_sink_state = cli->ucsi_sink_unsupported ? BM_PDOS_UNSUPPORTED : BM_PDOS_FAILED;
         cli->ucsi_sink_pdo_count = 0U;
         memset(cli->ucsi_sink_pdos, 0, sizeof(cli->ucsi_sink_pdos));
@@ -689,6 +737,17 @@ static void bm_ucsi_fail_pdos(BM_CLIENT *cli) {
         return;
     }
     cli->pd_sample_dirty = 1U;
+}
+
+/* A response that was received but cannot be parsed is a terminal result for
+ * this discovery generation. Retrying it immediately would keep the state
+ * machine in a PDO loop when the PPM is consistently returning malformed
+ * data. Transport failures and command timeouts use the retry bit above. */
+static void bm_ucsi_finish_pdo_failure(BM_CLIENT *cli) {
+    int sink = cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS ? 1 : 0;
+    if (!bm_ucsi_is_pdo_step(cli->ucsi_step)) return;
+    cli->ucsi_pdo_query_failed &= (uint8_t)~(1U << sink);
+    cli->ucsi_pdo_retry_at_ms[sink] = UINT64_MAX;
 }
 
 static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
@@ -699,11 +758,14 @@ static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
     cli->ucsi_cur_needs_ack_cc = needs_ack_cc;
     cli->ucsi_poll_count       = 0U;
     cli->ucsi_cmd_had_error    = 0;
+    if (bm_ucsi_is_pdo_step(step)) cli->ucsi_pdo_query_failed &= (uint8_t)~(1U << (step == UCSI_STEP_GET_SINK_PDOS ? 1 : 0));
     cli->ucsi_next_poll_ms     = now_ms;
     if (bm_ucsi_send_write(cli, cmd, now_ms) == 0) {
         cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
     } else {
         bm_ucsi_fail_pdos(cli);
+        if (bm_ucsi_is_pdo_step(step)) bm_ucsi_schedule_pdo_retry(cli, step, now_ms);
+        cli->ucsi_cmd_had_error = 0;
         cli->ucsi_sub = UCSI_SUB_NONE;
         if (cli->ucsi_ready) {
             cli->ucsi_step = UCSI_STEP_READY;
@@ -769,7 +831,7 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     }
     cli->pd_sample_dirty = 1U;
     if (!pd_sink || gen_bumped || prev_op != opmode || prev_dir != power_dir ||
-        (change_bits & (UCSI_CONSTAT_CHANGE_PDOS | UCSI_CONSTAT_PD_RESET))) {
+        (change_bits & (UCSI_CONSTAT_CHANGE_PDOS | UCSI_CONSTAT_CHANGE_POWER_LEVEL | UCSI_CONSTAT_PD_RESET))) {
         bm_reset_pd_lists(cli);
         /* sheng's 1.1 PPM leaves all optional feature bits zero. Probe once
          * on PD entry and stop probing if the PPM replies NOT_SUPPORTED. */
@@ -871,6 +933,7 @@ static void bm_ucsi_read_pdos(BM_CLIENT *cli, const uint8_t *mi) {
     if ((length & 3U) || length > requested * 4U || offset + length / 4U > UCSI_MAX_SOURCE_PDOS) {
         bm_log(cli, "[UCSI-PD] invalid GET_PDOS response length\r\n");
         bm_ucsi_fail_pdos(cli);
+        bm_ucsi_finish_pdo_failure(cli);
         return;
     }
     for (uint32_t i = 0U; i < length / 4U; ++i) {
@@ -880,6 +943,7 @@ static void bm_ucsi_read_pdos(BM_CLIENT *cli, const uint8_t *mi) {
             for (++i; i < length / 4U; ++i) {
                 if (bm_rd_le32(mi + i * 4U)) {
                     bm_ucsi_fail_pdos(cli);
+                    bm_ucsi_finish_pdo_failure(cli);
                     return;
                 }
             }
@@ -897,6 +961,7 @@ static void bm_ucsi_read_pdos(BM_CLIENT *cli, const uint8_t *mi) {
     }
     if (!*count) {
         bm_ucsi_fail_pdos(cli);
+        bm_ucsi_finish_pdo_failure(cli);
         return;
     }
     int more = offset == 0U && *count == 4U;
@@ -1040,6 +1105,7 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
         cli->pd_sample_dirty = 1U;
         if (cli->ucsi_cmd_had_error) {
             bm_ucsi_fail_pdos(cli);
+            bm_ucsi_schedule_pdo_retry(cli, done_step, now_ms);
             /* A rejected but acknowledged source query does not block a local query. */
             if (acked && done_step == UCSI_STEP_GET_PDOS) cli->ucsi_cmd_had_error = 0;
             bm_log(cli, "[UCSI-PD] PDO query failed, retaining PD status\r\n");
@@ -1303,8 +1369,10 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
 
     if (cli->ucsi_inflight_op != 0) {
         if (now_ms >= cli->ucsi_inflight_deadline_ms) {
+            BM_UCSI_STEP timed_out_step = cli->ucsi_step;
             bm_log(cli, "[UCSI] GLink transaction timeout\r\n");
             bm_ucsi_fail_pdos(cli);
+            bm_ucsi_schedule_pdo_retry(cli, timed_out_step, now_ms);
             cli->ucsi_inflight_op = 0;
             cli->ucsi_cmd_had_error = 1;
             if (cli->ucsi_ready) {
@@ -1357,6 +1425,16 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     }
 
     if (cli->ucsi_step == UCSI_STEP_READY && cli->ucsi_sub == UCSI_SUB_NONE) {
+        /* Re-run a transiently rejected PDO query after backoff. Unsupported is terminal. */
+        if ((cli->ucsi_pdo_query_failed & 1U) && cli->ucsi_pdo_retry_at_ms[0] <= now_ms &&
+            cli->ucsi_connected && !cli->ucsi_power_dir && cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
+            cli->ucsi_pdos_pending = 1U;
+        }
+        if ((cli->ucsi_pdo_query_failed & 2U) && cli->ucsi_pdo_retry_at_ms[1] <= now_ms &&
+            cli->ucsi_connected && !cli->ucsi_power_dir && cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
+            cli->ucsi_sink_state = BM_PDOS_PENDING;
+        }
+
         /* Priority 1: latched connector change */
         if (cli->ucsi_pending_conn_change != 0U) {
             uint8_t conn = cli->ucsi_pending_conn_change;
