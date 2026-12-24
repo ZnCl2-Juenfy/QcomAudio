@@ -511,6 +511,7 @@ static void bm_cancel_adapter_auth(BM_CLIENT *cli, const char *reason) {
     cli->auth_attempt      = 0U;
     cli->auth_sub_tries    = 0U;
     cli->auth_done_for_gen = 0U;
+    cli->late_pdo2_pending = cli->late_pdo2_used = 0U;
     cli->auth_active_gen   = 0U;
     cli->auth_next_ms      = 0ULL;
     cli->auth_deadline_ms  = 0ULL;
@@ -596,6 +597,7 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_connect_change_latched = 0;
     cli->ucsi_pdos_unsupported = 0U;
     cli->ucsi_sink_unsupported = 0U;
+    cli->late_pdo2_pending = cli->late_pdo2_used = 0U;
     cli->pd_rechecks = cli->pd_recheck_pending = 0U;
     cli->pd_mismatch_since_ms = 0ULL;
     bm_reset_pd_lists(cli);
@@ -838,7 +840,17 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     if (connect_change) {
         cli->ucsi_connect_change_latched = 1;
     }
+    if ((power_dir && !prev_dir) || (cli->late_pdo2_used && (!pd_sink || pflags))) {
+        cli->ucsi_data_host_requested = 0;
+        cli->ucsi_data_host_sent = 0;
+        cli->ucsi_data_host_error = 0;
+        if (cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED) {
+            bm_cancel_adapter_auth(cli, "power-role-or-partner-change");
+            if (!power_dir && connected) cli->auth_done_for_gen = cli->attach_gen;
+        }
+    }
     if (gen_bumped || !connected || power_dir || prev_dir != power_dir) {
+        cli->late_pdo2_pending = cli->late_pdo2_used = 0U;
         cli->pd_recheck_pending = cli->pd_rechecks = 0U;
         cli->pd_mismatch_since_ms = 0ULL;
     }
@@ -1183,6 +1195,15 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
 
     case UCSI_STEP_ACK_CI:
         cli->ucsi_connect_change_latched = 0;
+        /* The PPM can coalesce a contract change into the indication being
+         * acknowledged. Sample once after ACK_CI, even without a new IND. */
+        if (cli->ucsi_active_conn == 1U && !cli->ucsi_cmd_had_error &&
+            !cli->ucsi_pending_conn_change && !cli->ucsi_ind_pending) {
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CONN_STATUS,
+                              UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            return;
+        }
         cli->ucsi_step = UCSI_STEP_READY;
         return;
 
@@ -1541,7 +1562,7 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
 
         /* Priority 3: MiPPS requested USB Host / DFP data role swap */
         if (cli->ucsi_data_host_requested && !cli->ucsi_data_host_sent && !cli->ucsi_data_host_error) {
-            if (cli->ucsi_connected &&
+            if (cli->ucsi_connected && !cli->ucsi_power_dir &&
                 cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
                 cli->ucsi_partner_type == UCSI_PARTNER_DFP) {
                 cli->ucsi_data_host_sent = 1;
@@ -1968,7 +1989,10 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
             cur->ValidMask              |= WINSHENG_BM_VALID_SMART_CHG;
             break;
         case XM_BATT_ADAPTER_ID:             cur->AdapterId       = v; break;
-        case XM_BATT_ADAPTER_SVID:           cur->AdapterSvid     = v; break;
+        case XM_BATT_ADAPTER_SVID:
+            cur->AdapterSvid = v;
+            cli->pd_refresh_mask |= BM_PD_SVID_FRESH;
+            break;
         case XM_BATT_PDO2:                   cur->Pdo2    = v; cli->pd_refresh_mask |= 32U; break;
         case XM_BATT_APDO_MAX:               cur->ApdoMax = v; cli->pd_refresh_mask |= 64U; break;
         case XM_BATT_BQ2597X_BUS_VOLTAGE:    cli->bq_vbus_mv      = v; break;
@@ -1984,6 +2008,11 @@ static int bm_usb_type_pd(uint32_t type) {
     return type >= WINSHENG_USB_TYPE_PD && type <= WINSHENG_USB_TYPE_PD_PPS;
 }
 
+static int bm_usb_type_legacy(uint32_t type) {
+    return (type >= WINSHENG_USB_TYPE_SDP && type <= WINSHENG_USB_TYPE_ACA) ||
+           type == WINSHENG_USB_TYPE_APPLE_BRICK || (type >= 0x80U && type <= 0x84U);
+}
+
 /* Reconcile delayed/missed connector notifications with fresh supply readings.
  * A GET_CONNECTOR_STATUS is a read, never a reset or a new power request. */
 static void bm_check_pd_status(BM_CLIENT *cli, uint64_t now_ms) {
@@ -1996,8 +2025,8 @@ static void bm_check_pd_status(BM_CLIENT *cli, uint64_t now_ms) {
         (mask & 1U) && s->UsbOnline && !cli->ac_zero_streak && !cli->ucsi_cmd_had_error &&
         !cli->ucsi_ind_pending && !cli->ucsi_pending_conn_change && cli->pd_rechecks < BM_PD_RECHECK_MAX) {
         if (cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
-            mismatch = (type >= WINSHENG_USB_TYPE_SDP && type <= WINSHENG_USB_TYPE_ACA) ||
-                       type == WINSHENG_USB_TYPE_APPLE_BRICK;
+            mismatch = bm_usb_type_legacy(type) ||
+                       ((mask & BM_PD_USB_REAL_FRESH) && bm_usb_type_legacy(cli->usb_real_type));
             if (cli->ucsi_source_complete && pos && pos <= cli->ucsi_partner_pdo_count &&
                 (mask & 4U) && s->UsbVoltageMv) {
                 uint32_t pdo = cli->ucsi_partner_pdos[pos - 1U];
@@ -2007,7 +2036,8 @@ static void bm_check_pd_status(BM_CLIENT *cli, uint64_t now_ms) {
                 if (mv && (s->UsbVoltageMv + tol < mv || s->UsbVoltageMv > mv + tol)) mismatch = 1;
             }
         } else {
-            mismatch = bm_usb_type_pd(type) || ((mask & BM_PD_USB_REAL_FRESH) && bm_usb_type_pd(cli->usb_real_type));
+            mismatch = bm_usb_type_pd(type) || ((mask & BM_PD_USB_REAL_FRESH) && bm_usb_type_pd(cli->usb_real_type)) ||
+                       ((mask & BM_PD_USB_TYPE_FRESH) && bm_usb_type_pd(s->UsbType));
         }
     }
     if (!mismatch) {
@@ -2029,6 +2059,8 @@ static uint32_t bm_legacy_usb_port(const BM_CLIENT *cli) {
         cli->ucsi_pending_conn_change || cli->pd_recheck_pending || cli->usb_moisture_sts ||
         (cli->pd_fresh & required) != required || s->UsbVoltageMv < 4000U || s->UsbVoltageMv > 5500U) return 0U;
     if (cli->usb_real_type && cli->usb_real_type != (s->RealType ? s->RealType : s->UsbAdapType)) return 0U;
+    if (cli->ucsi_cmd_had_error || ((cli->pd_fresh & BM_PD_USB_TYPE_FRESH) && bm_usb_type_pd(s->UsbType)) ||
+        ((cli->pd_fresh & BM_PD_VOLT_MAX_FRESH) && cli->usb_voltage_max_mv > 5500U)) return 0U;
     if (cli->ucsi_ready) {
         if (cli->ucsi_step != UCSI_STEP_READY || !cli->ucsi_connected || cli->ucsi_power_dir ||
             (cli->ucsi_power_op_mode != UCSI_PWR_OPMODE_DEFAULT &&
@@ -2057,13 +2089,16 @@ static void bm_evaluate_sdp_cdp_icl(BM_CLIENT *cli, uint64_t now_ms) {
         target_ua = BM_CDP_LIMIT_UA;
     } else {
         cli->icl_pending_ua = 0U;
+        /* Require two consecutive legacy polls after an intervening PD or
+         * inconclusive sample. Preserve the per-attach retry budget. */
+        cli->icl_last_port_type = 0U;
         return;
     }
 
     if (port_type != cli->icl_last_port_type || cli->attach_gen != cli->icl_last_attach_gen) {
+        if (cli->attach_gen != cli->icl_last_attach_gen) cli->icl_attempts = 0U;
         cli->icl_last_port_type  = port_type;
         cli->icl_last_attach_gen = cli->attach_gen;
-        cli->icl_attempts        = 0U;
         /* Initial BC1.2 classification can precede PD negotiation. Require a
          * later, fresh poll of this same legacy port before imposing an ICL. */
         cli->icl_retry_after_ms  = now_ms + BM_ICL_SETTLE_MS;
@@ -2517,7 +2552,7 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
         return;
 
     case AUTH_ST_CHECK_PDO2:
-        if (ok && val != 0U) {
+        if (ok && val != 0U && val != UINT32_MAX) {
             cli->last_mipps_pdo2 = val;
             cli->work_snap.Pdo2  = val;
             cli->auth_sub_tries  = 0U;
@@ -2536,6 +2571,7 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
             } else {
                 bm_log(cli, "[MIPPS] PDO2=0 after 5 tries -> skipping Host role & VDM\r\n");
                 cli->auth_done_for_gen = cli->auth_active_gen;
+                cli->late_pdo2_pending = !cli->late_pdo2_used && !cli->auth_attempt;
                 cli->auth_state        = AUTH_ST_IDLE;
             }
         }
@@ -2770,19 +2806,36 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
     }
 }
 
+/* A slow charger may expose its Xiaomi PDO only after the initial probes.
+ * Re-enter normal discovery once, on a complete new poll of a PD sink. */
+static int bm_late_pdo2_ready(const BM_CLIENT *cli) {
+    const WINSHENG_BATTMGR_SNAPSHOT *s = &cli->work_snap;
+    const uint32_t required = 1U | 16U | 32U | BM_PD_USB_REAL_FRESH | BM_PD_MOISTURE_FRESH | BM_PD_SVID_FRESH;
+    return cli->late_pdo2_pending && !cli->late_pdo2_used && cli->auth_active_gen == cli->attach_gen &&
+           cli->ucsi_ready && cli->ucsi_step == UCSI_STEP_READY && cli->ucsi_connected && !cli->ucsi_power_dir &&
+           cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD && !cli->ucsi_partner_flags &&
+           !cli->ucsi_ind_pending && !cli->ucsi_pending_conn_change && !cli->ucsi_cmd_had_error &&
+           !cli->refresh_active && !cli->ac_zero_streak && (cli->pd_fresh & required) == required &&
+           s->UsbOnline && !cli->usb_moisture_sts && bm_usb_type_pd(s->RealType) &&
+           (!cli->usb_real_type || bm_usb_type_pd(cli->usb_real_type)) &&
+           s->Pdo2 && s->Pdo2 != UINT32_MAX && s->AdapterSvid == XM_MIPPS_SVID;
+}
+
 static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli->fg_auth_done) return 0;
     /* Wait for UCSI init to finish (unless UCSI failed/disabled) so SET_UOR(DFP) is always available */
     if (!cli->ucsi_ready && cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
         return 0;
     }
-    if (cli->attach_gen == 0U || cli->auth_done_for_gen == cli->attach_gen) return 0;
+    if (cli->attach_gen == 0U) return 0;
     if (now_ms < cli->auth_next_ms) return 0;
+    if (cli->auth_done_for_gen == cli->attach_gen) return bm_late_pdo2_ready(cli);
 
     int connected = cli->ucsi_ready ? (cli->ucsi_connected != 0U)
                                     : (cli->work_snap.UsbOnline != 0U);
     if (!connected) return 0;
 
+    if (cli->ucsi_ready && cli->ucsi_power_dir) return 0;
     int pd_sink = (cli->ucsi_ready && cli->ucsi_connected &&
                    cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
                    cli->ucsi_power_dir == 0U);
@@ -2819,6 +2872,11 @@ static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
             cli->auth_next_ms        = now_ms;
             bm_log(cli, "[MIPPS] scheduling one late FG1 digest retry\r\n");
         } else if (bm_auth_should_start_mipps(cli, now_ms)) {
+            if (cli->auth_done_for_gen == cli->attach_gen) {
+                cli->late_pdo2_used = 1U;
+                bm_log(cli, "[MIPPS] late Xiaomi PDO2 on same cable, rechecking charger once\r\n");
+            }
+            cli->late_pdo2_pending = 0U;
             cli->auth_active_gen = cli->attach_gen;
             cli->auth_attempt    = 0U;
             cli->auth_sub_tries  = 0U;

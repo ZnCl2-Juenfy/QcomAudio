@@ -557,6 +557,7 @@ typedef struct _BM_CLIENT {
     uint32_t  ucsi_ind_count;      /* monotonic count of UC_UCSI_USBC_NOTIFY_IND packets */
     uint32_t  last_usb_online;
     uint32_t  auth_done_for_gen;
+    uint8_t   late_pdo2_pending, late_pdo2_used;
     uint32_t  auth_active_gen;
     uint32_t  auth_attempt;
     uint32_t  auth_sub_tries;
@@ -613,6 +614,7 @@ void bm_pd_sample_v2(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V2 *out)
 #define BM_PD_COMPLIANT_FRESH    (1U << 12)
 #define BM_PD_USB_TEMP_FRESH     (1U << 13)
 #define BM_PD_MOISTURE_FRESH     (1U << 14)
+#define BM_PD_SVID_FRESH         (1U << 15)
 typedef struct _BM_PD_SAMPLE_V3 {
     BM_PD_SAMPLE_V2 v2;
     uint32_t valid, usb_real_type, voltage_max_mv, usb_type, typec_compliant;

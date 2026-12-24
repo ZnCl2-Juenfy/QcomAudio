@@ -64,6 +64,7 @@ typedef struct MockEnv {
     uint32_t conn_status;
     uint16_t local_pd, status_pd;
     uint32_t rdo;
+    uint32_t rdo_on_ack;
     int zero_features, reject_pdos, bad_pdo_length, get_pdos_count;
     uint8_t pdo_count, cap_len, status_len;
     uint32_t pdos[7];
@@ -527,6 +528,10 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             } else {
                 m->ack_ci_count++;
                 m->pending_conn_change = 0;
+                if (m->rdo_on_ack) {
+                    m->rdo = m->rdo_on_ack;
+                    m->rdo_on_ack = 0U;
+                }
                 if (m->keep_conn_change_until_ack) {
                     m->conn_status &= 0xFFFF0000U;
                 }
@@ -713,11 +718,13 @@ static void test_ucsi_strict_654_and_no_pan_en(void) {
     pump_reactor(&cli, &m, &snap, 50ULL, NULL);
     assert(m.strict_ack_violation == 0);
     assert(m.pending_conn_change == 0);
-    assert(m.cmd_count == 15);
+    assert(m.cmd_count == 17);
     assert(m.cmds[12] == (UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16)));
     assert(m.cmds[13] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
     assert(m.cmds[14] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_CONNECTOR_CHANGE));
-    assert(m.ack_cc_count == 6);
+    assert(m.cmds[15] == (UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16)));
+    assert(m.cmds[16] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
+    assert(m.ack_cc_count == 7);
     assert(m.ack_ci_count == 1);
 
     /* Unsolicited Altmode PAN indication still gets cleanly ACKed */
@@ -729,7 +736,7 @@ static void test_ucsi_strict_654_and_no_pan_en(void) {
     m.cci = UCSI_CCI_BUSY | (1U << 1);
     mock_push_ucsi_ind(&m);
     pump_reactor(&cli, &m, &snap, 50ULL, NULL);
-    assert(m.cmd_count == 15);
+    assert(m.cmd_count == 17);
     assert(m.strict_ack_violation == 0);
 
     /* Also test 48B buffer (v1.1 & mismatched v2.0) + init pending connector drain */
@@ -750,7 +757,7 @@ static void test_ucsi_strict_654_and_no_pan_en(void) {
         assert(cli.ucsi_ready == 1);
         assert(cli.ucsi_buf_len == UCSI_BUF_V1_SIZE);
         assert(m.pending_conn_change == 0);
-        assert(m.ack_cc_count == 6);
+        assert(m.ack_cc_count == 7);
         assert(m.ack_ci_count == 1);
     }
 }
@@ -1731,7 +1738,144 @@ static void test_pd_contract_rechecks(void) {
     }
 }
 
+static void test_pd_power_role_reversal(void) {
+    MockEnv m = {0};
+    BM_CLIENT cli;
+    BM_IO_OPS ops;
+    WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+    m.version = 0x0110U;
+    m.zero_features = 1;
+    m.fg_auth[0] = m.fg_auth[1] = m.usb_online = 1U;
+    m.usb_adap_type = m.real_type = m.usb_real_type = WINSHENG_USB_TYPE_PD;
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 0, UCSI_PARTNER_DFP, 0);
+    init_ops(&ops, &m);
+    bm_client_init(&cli, &ops);
+    bm_reactor_start(&cli, 0);
+    pump_reactor(&cli, &m, &snap, 1000ULL, NULL);
+    assert(cli.auth_state == AUTH_ST_CHECK_PDO2);
+    /* The connector changes first. Battery manager still reports external PD. */
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 1, 0, UCSI_PARTNER_DFP, 0);
+    m.pending_conn_change = 1;
+    mock_push_ucsi_ind(&m);
+    m.pdo2 = 0x00019096U;
+    m.svid = XM_MIPPS_SVID;
+    pump_reactor(&cli, &m, &snap, 15000ULL, NULL);
+    assert(cli.ucsi_power_dir && cli.auth_state == AUTH_ST_IDLE);
+    assert(!cli.ucsi_data_host_requested && !m.set_uor_count && !m.vdm_write_count);
+    assert(!m.icl_write_count && !m.strict_ack_violation && !m.awaiting_ack);
+}
+
+static void test_interrupted_legacy_settle(void) {
+    for (int i = 0; i < 4; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        m.version = 0x0110U;
+        m.zero_features = 1;
+        m.usb_online = m.fg_auth[0] = m.fg_auth[1] = 1U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_DEFAULT, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.real_type = m.usb_type = m.usb_adap_type = m.usb_real_type = WINSHENG_USB_TYPE_SDP;
+        m.usb_ulim_ua = 500000U;
+        m.icl_reflect_write = 1;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 1000ULL, NULL);
+        assert(!m.icl_write_count && cli.icl_last_port_type == WINSHENG_USB_TYPE_SDP);
+        if (i == 0) m.usb_type = WINSHENG_USB_TYPE_PD;
+        if (i == 1) m.usb_volt_max_uv = 9000000U;
+        if (i == 2) m.usb_real_type = 0x80U;
+        if (i == 3) m.usb_moisture = 1U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 3000ULL, NULL);
+        assert(!m.icl_write_count && !cli.icl_last_port_type);
+        m.usb_type = m.usb_real_type = WINSHENG_USB_TYPE_SDP;
+        m.usb_volt_max_uv = 5000000U;
+        m.usb_moisture = 0U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 1700ULL, NULL);
+        assert(!m.icl_write_count);
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        assert(m.icl_write_count == 1 && m.last_icl_written_ua == 900000U);
+    }
+}
+
+static void test_pd_contract_changed_during_ack(void) {
+    const uint32_t mv[] = { 5000U, 9000U, 15000U, 20000U };
+    for (unsigned i = 0; i < 4; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        m.version = 0x0110U;
+        m.zero_features = m.keep_conn_change_until_ack = 1;
+        m.usb_online = m.fg_auth[0] = m.fg_auth[1] = 1U;
+        m.usb_adap_type = m.real_type = m.usb_real_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_UFP, 0);
+        m.rdo = i == 0 ? 0x230320c8U : 0x130320c8U;
+        m.pdo_count = 4U;
+        for (unsigned j = 0; j < 4; ++j) m.pdos[j] = ((mv[j] / 50U) << 10) | 300U;
+        m.sink_count = 1;
+        m.sink_pdos[0] = 0x2601912cU;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        uint32_t gen = cli.attach_gen;
+        m.pending_conn_change = 1;
+        m.conn_status |= UCSI_CONSTAT_CHANGE_POWER_LEVEL;
+        m.rdo_on_ack = ((i + 1U) << 28) | 0x030320c8U;
+        m.usb_volt_override_uv = mv[i] * 1000U;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(!m.rdo_on_ack && cli.ucsi_rdo == m.rdo && cli.ucsi_source_complete);
+        assert(cli.ucsi_partner_pdos[i] == m.pdos[i] && cli.attach_gen == gen);
+        assert(m.ack_ci_count == 1 && !m.awaiting_ack && !m.strict_ack_violation);
+        assert(!m.icl_write_count && !m.set_uor_count && m.reset_count == 1);
+    }
+}
+
+static void test_late_xiaomi_pdo2(void) {
+    for (int i = 0; i < 6; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        m.version = 0x0110U;
+        m.zero_features = 1;
+        m.fg_auth[0] = m.fg_auth[1] = m.usb_online = 1U;
+        m.usb_adap_type = m.real_type = m.usb_real_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, i == 1, UCSI_PARTNER_DFP, 0);
+        m.svid = i == 2 ? 0x1234U : XM_MIPPS_SVID;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 5500ULL, NULL);
+        assert(cli.late_pdo2_pending && !m.set_uor_count && !m.vdm_write_count);
+        m.pdo2 = i == 3 ? UINT32_MAX : 0x00019096U;
+        if (i == 4) m.usb_moisture = 1U;
+        if (i == 5) m.usb_real_type = 0x80U;
+        bm_reactor_request_refresh(&cli, 1);
+        pump_reactor(&cli, &m, &snap, 20000ULL, NULL);
+        assert(cli.late_pdo2_used == (i == 0) && m.set_uor_count == (i == 0));
+        if (i) assert(!m.vdm_write_count);
+        assert(!m.icl_write_count && !m.strict_ack_violation && !m.awaiting_ack);
+        m.conn_status = UCSI_CONSTAT_CHANGE_CONNECT;
+        m.pending_conn_change = 1;
+        m.usb_online = 0U;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        assert(!cli.late_pdo2_pending && !cli.late_pdo2_used);
+    }
+}
+
 int main(void) {
+    test_pd_power_role_reversal();
+    test_interrupted_legacy_settle();
+    test_pd_contract_changed_during_ack();
+    test_late_xiaomi_pdo2();
     test_pd_contract_rechecks();
     test_pd_recovery();
     test_pd_sink_and_limits();
@@ -1747,6 +1891,6 @@ int main(void) {
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
     test_power_poll_caps_and_adaptive_pump_timer();
-    printf("PASS: test_battmgr_ucsi_host (15 suites including PD discovery, recovery and ICL retry)\n");
+    printf("PASS: test_battmgr_ucsi_host (19 suites including PD discovery, recovery and ICL retry)\n");
     return 0;
 }
