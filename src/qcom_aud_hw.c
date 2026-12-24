@@ -5907,41 +5907,6 @@ static void BmIoPenSample(uint32_t valid, const uint32_t raw[7]) {
     }
 }
 
-/* All volatile reports describe the same sample. */
-static void BmIoPdSample(const BM_CLIENT *cli) {
-    UNICODE_STRING path, value;
-    OBJECT_ATTRIBUTES oa;
-    HANDLE key;
-    BM_PD_SAMPLE_V4 sample;
-    C_ASSERT(sizeof(BM_PD_SAMPLE) == 96);
-    C_ASSERT(sizeof(BM_PD_SAMPLE_V2) == 152);
-    C_ASSERT(sizeof(BM_PD_SAMPLE_V3) == 184);
-    C_ASSERT(sizeof(BM_PD_SAMPLE_V4) == 208);
-    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\PdTelemetry");
-    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL))) return;
-    RtlInitUnicodeString(&value, L"SampleV4");
-    if (cli) {
-        bm_pd_sample_v4(cli, KeQueryInterruptTime(), &sample);
-        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample, sizeof(sample));
-        RtlInitUnicodeString(&value, L"SampleV3");
-        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample.v3, sizeof(sample.v3));
-        RtlInitUnicodeString(&value, L"SampleV2");
-        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample.v3.v2, sizeof(sample.v3.v2));
-        RtlInitUnicodeString(&value, L"SampleV1");
-        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, &sample.v3.v2.v1, sizeof(sample.v3.v2.v1));
-    } else {
-        (void)ZwDeleteValueKey(key, &value);
-        RtlInitUnicodeString(&value, L"SampleV3");
-        (void)ZwDeleteValueKey(key, &value);
-        RtlInitUnicodeString(&value, L"SampleV2");
-        (void)ZwDeleteValueKey(key, &value);
-        RtlInitUnicodeString(&value, L"SampleV1");
-        (void)ZwDeleteValueKey(key, &value);
-    }
-    ZwClose(key);
-}
-
 static void BmIoLogLine(void *ctx, const char *line) {
     UNREFERENCED_PARAMETER(ctx);
     if (line) {
@@ -6257,10 +6222,6 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             }
             int snapUpdated = 0;
             waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
-            if (snapUpdated || cli.pd_sample_dirty) {
-                cli.pd_sample_dirty = 0U;
-                BmIoPdSample(&cli);
-            }
 
             if (snapUpdated) {
                 PublishBattSnapshot(Hw, &snap);
@@ -6443,7 +6404,6 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         (void)KeWaitForMultipleObjects(3U, waitObjs, WaitAny, Executive, KernelMode, FALSE, &waitTo, NULL);
     }
 
-    BmIoPdSample(NULL);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

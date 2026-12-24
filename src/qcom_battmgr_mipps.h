@@ -54,20 +54,8 @@ extern "C" {
 #define UCSI_CMD_GET_CAPABILITY         0x06ULL
 #define UCSI_CMD_GET_CONNECTOR_CAP      0x07ULL
 #define UCSI_CMD_SET_UOR                0x09ULL
-#define UCSI_CMD_GET_PDOS               0x10ULL
 #define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
 #define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
-/* UCSI 1.1 SET_POWER_LEVEL. Sink, PPM-defined maximum and Type-C current. */
-#define UCSI_CMD_SET_POWER_LEVEL        0x14ULL
-#define UCSI_SINK_AUTO_POWER(conn)      (UCSI_CMD_SET_POWER_LEVEL | ((uint64_t)(conn) << 16))
-
-/* GET_PDOS returns up to four objects per command, seven per SPR list. */
-#define UCSI_MAX_SOURCE_PDOS            7U
-#define UCSI_GET_LOCAL_SINK_PDOS(conn, offset, count) \
-    (UCSI_CMD_GET_PDOS | ((uint64_t)(conn) << 16) | \
-     ((uint64_t)(offset) << 24) | ((uint64_t)((count) - 1U) << 32))
-#define UCSI_GET_PARTNER_SRC_PDOS(conn, offset, count) \
-    (UCSI_GET_LOCAL_SINK_PDOS(conn, offset, count) | (1ULL << 23) | (1ULL << 34))
 
 /* UCSI SET_UOR (Section 6.5.9): Connector[22:16], Role[25:23] (DFP=bit23, UFP=bit24, Accept=bit25) */
 #define UCSI_UOR_DFP                    (1ULL << 23)
@@ -90,9 +78,6 @@ extern "C" {
 
 /* UCSI GET_CONNECTOR_STATUS fields (UCSI Table 6-39) */
 #define UCSI_CONSTAT_CHANGE_CONNECT     (1U << 14)
-#define UCSI_CONSTAT_CHANGE_PDOS        (1U << 5)
-#define UCSI_CONSTAT_CHANGE_POWER_LEVEL (1U << 6)
-#define UCSI_CONSTAT_PD_RESET           (1U << 7)
 #define UCSI_PWR_OPMODE_NONE            0U
 #define UCSI_PWR_OPMODE_DEFAULT         1U
 #define UCSI_PWR_OPMODE_BC              2U
@@ -192,9 +177,6 @@ extern "C" {
 #define BM_USB_ADAP_TYPE                7U
 #define BM_USB_MOISTURE_DET_EN          8U
 #define BM_USB_MOISTURE_DET_STS         9U
-#define BM_USB_TEMP                     10U
-#define BM_USB_REAL_TYPE                11U
-#define BM_USB_TYPEC_COMPLIANT          12U
 
 /* Xiaomi vendor properties (BATTMGR_XM_PROPERTY_GET/SET 0x50/0x51) */
 #define XM_BATT_VERIFY_DIGEST           0x01U
@@ -290,12 +272,8 @@ typedef enum _BM_UCSI_STEP {
     UCSI_STEP_READY,
     UCSI_STEP_IND_READ,
     UCSI_STEP_CONN_STATUS,
-    UCSI_STEP_GET_PDOS,
-    UCSI_STEP_GET_SINK_PDOS,
     UCSI_STEP_ACK_CI,
     UCSI_STEP_SET_UOR,
-    UCSI_STEP_AUTO_POWER,
-    UCSI_STEP_READ_ERROR,
     UCSI_STEP_ACK_STALE_CC,
     UCSI_STEP_FAILED
 } BM_UCSI_STEP;
@@ -310,7 +288,6 @@ typedef enum _BM_UCSI_SUB {
     UCSI_SUB_POLL_CANCEL,
     UCSI_SUB_WAIT_CANCEL_ACK_WRITE,
     UCSI_SUB_POLL_CANCEL_ACK,
-    UCSI_SUB_POLL_PDO_SYNC,
     UCSI_SUB_WAIT_READ
 } BM_UCSI_SUB;
 
@@ -462,37 +439,7 @@ typedef struct _BM_CLIENT {
     uint8_t   ucsi_power_dir;
     uint8_t   ucsi_partner_flags;
     uint8_t   ucsi_partner_type;
-    uint16_t  ucsi_local_pd_version;
-    uint16_t  ucsi_status_pd_version;
-    uint32_t  ucsi_rdo;
     uint32_t  ucsi_conn_gen;
-    uint32_t  ucsi_partner_pdos[UCSI_MAX_SOURCE_PDOS];
-    uint8_t   ucsi_partner_pdo_count;
-    uint8_t   ucsi_pdos_pending;
-    uint8_t   ucsi_pdos_unsupported;
-    uint8_t   ucsi_source_complete;
-    uint32_t  ucsi_sink_pdos[UCSI_MAX_SOURCE_PDOS];
-    uint8_t   ucsi_sink_pdo_count;
-    uint8_t   ucsi_sink_state;
-    uint8_t   ucsi_sink_unsupported;
-    /* Read-only discovery retries are independent for the source and sink. */
-    uint8_t   ucsi_pdo_query_failed; /* bit 0 source, bit 1 local sink */
-    uint8_t   ucsi_pdo_retries[2];
-    uint64_t  ucsi_pdo_retry_at_ms[2];
-    uint32_t  ucsi_pdo_cmd_cci;
-    uint8_t   ucsi_pdo_page[16]; /* MESSAGE_IN is overwritten by ACK reads */
-    uint8_t   ucsi_pdo_sync_tries;
-    uint8_t   ucsi_read_error_pending;
-    uint32_t  ucsi_last_failed_cmd, ucsi_error_status, ucsi_charge_status;
-    uint8_t   pd_recovery, pd_attempts, pd_post_status, pd_auto_unsupported;
-    uint32_t  pd_target_mv, pd_confirmed_rdo;
-    uint64_t  pd_verify_deadline_ms, pd_power_retry_after_ms;
-    uint8_t   pd_sample_dirty;
-    uint16_t  pd_fresh;
-    uint16_t  pd_refresh_mask;
-    uint32_t  usb_real_type, usb_voltage_max_mv, usb_temp_raw, usb_typec_compliant;
-    uint8_t   pd_recheck_pending, pd_rechecks;
-    uint64_t  pd_mismatch_since_ms;
     int       ucsi_data_host_requested;
     int       ucsi_data_host_sent;
     int       ucsi_data_host_error;
@@ -567,7 +514,6 @@ typedef struct _BM_CLIENT {
     uint32_t  ucsi_ind_count;      /* monotonic count of UC_UCSI_USBC_NOTIFY_IND packets */
     uint32_t  last_usb_online;
     uint32_t  auth_done_for_gen;
-    uint8_t   late_pdo2_pending, late_pdo2_used;
     uint32_t  auth_active_gen;
     uint32_t  auth_attempt;
     uint32_t  auth_sub_tries;
@@ -595,53 +541,6 @@ typedef struct _BM_CLIENT {
     /* Working snapshot accumulated across non-blocking property reads */
     WINSHENG_BATTMGR_SNAPSHOT work_snap;
 } BM_CLIENT;
-
-/* QcomAudio\PdTelemetry\SampleV1. All fields little-endian, time in 100 ns. */
-typedef struct _BM_PD_SAMPLE {
-    uint64_t interrupt_time;
-    uint32_t ready, ucsi_version, local_pd, status_pd, connector_status, rdo;
-    uint32_t count, unsupported, online, real_type, adapter_type, mv, ma, pdo2, apdo_max;
-    uint32_t pdos[UCSI_MAX_SOURCE_PDOS];
-} BM_PD_SAMPLE;
-void bm_pd_sample(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE *out);
-
-/* SampleV2 keeps the V1 prefix. Sink fixed PDOs report operating current. */
-enum { BM_PDOS_UNKNOWN, BM_PDOS_COMPLETE, BM_PDOS_UNSUPPORTED, BM_PDOS_FAILED, BM_PDOS_PENDING };
-#define BM_PD_MAX_FRESH   128U
-#define BM_PD_LIMIT_FRESH 256U
-typedef struct _BM_PD_SAMPLE_V2 {
-    BM_PD_SAMPLE v1;
-    uint32_t sink_count, sink_state, source_complete, current_valid;
-    uint32_t current_max_ma, input_limit_ma, features;
-    uint32_t sink_pdos[UCSI_MAX_SOURCE_PDOS];
-} BM_PD_SAMPLE_V2;
-void bm_pd_sample_v2(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V2 *out);
-
-/* The six high freshness bits map to V3 valid bits 0..5 in wire order. */
-#define BM_PD_USB_REAL_FRESH     (1U << 9)
-#define BM_PD_VOLT_MAX_FRESH     (1U << 10)
-#define BM_PD_USB_TYPE_FRESH     (1U << 11)
-#define BM_PD_COMPLIANT_FRESH    (1U << 12)
-#define BM_PD_USB_TEMP_FRESH     (1U << 13)
-#define BM_PD_MOISTURE_FRESH     (1U << 14)
-#define BM_PD_SVID_FRESH         (1U << 15)
-typedef struct _BM_PD_SAMPLE_V3 {
-    BM_PD_SAMPLE_V2 v2;
-    uint32_t valid, usb_real_type, voltage_max_mv, usb_type, typec_compliant;
-    uint32_t usb_temp_raw, moisture_raw, rechecks;
-} BM_PD_SAMPLE_V3;
-void bm_pd_sample_v3(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V3 *out);
-
-enum {
-    BM_PD_IDLE, BM_PD_PENDING, BM_PD_SENT, BM_PD_ACKED, BM_PD_RECOVERED,
-    BM_PD_REJECTED, BM_PD_UNCONFIRMED, BM_PD_SKIPPED
-};
-typedef struct _BM_PD_SAMPLE_V4 {
-    BM_PD_SAMPLE_V3 v3;
-    uint32_t charge_status, failed_cmd, error_status;
-    uint32_t recovery, attempts, target_mv;
-} BM_PD_SAMPLE_V4;
-void bm_pd_sample_v4(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V4 *out);
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 
