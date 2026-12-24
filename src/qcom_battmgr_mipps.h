@@ -57,6 +57,9 @@ extern "C" {
 #define UCSI_CMD_GET_PDOS               0x10ULL
 #define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
 #define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
+/* UCSI 1.1 SET_POWER_LEVEL. Sink, PPM-defined maximum and Type-C current. */
+#define UCSI_CMD_SET_POWER_LEVEL        0x14ULL
+#define UCSI_SINK_AUTO_POWER(conn)      (UCSI_CMD_SET_POWER_LEVEL | ((uint64_t)(conn) << 16))
 
 /* GET_PDOS returns up to four objects per command, seven per SPR list. */
 #define UCSI_MAX_SOURCE_PDOS            7U
@@ -291,6 +294,8 @@ typedef enum _BM_UCSI_STEP {
     UCSI_STEP_GET_SINK_PDOS,
     UCSI_STEP_ACK_CI,
     UCSI_STEP_SET_UOR,
+    UCSI_STEP_AUTO_POWER,
+    UCSI_STEP_READ_ERROR,
     UCSI_STEP_ACK_STALE_CC,
     UCSI_STEP_FAILED
 } BM_UCSI_STEP;
@@ -477,6 +482,11 @@ typedef struct _BM_CLIENT {
     uint32_t  ucsi_pdo_cmd_cci;
     uint8_t   ucsi_pdo_page[16]; /* MESSAGE_IN is overwritten by ACK reads */
     uint8_t   ucsi_pdo_sync_tries;
+    uint8_t   ucsi_read_error_pending;
+    uint32_t  ucsi_last_failed_cmd, ucsi_error_status, ucsi_charge_status;
+    uint8_t   pd_recovery, pd_attempts, pd_post_status, pd_auto_unsupported;
+    uint32_t  pd_target_mv, pd_confirmed_rdo;
+    uint64_t  pd_verify_deadline_ms, pd_power_retry_after_ms;
     uint8_t   pd_sample_dirty;
     uint16_t  pd_fresh;
     uint16_t  pd_refresh_mask;
@@ -621,6 +631,17 @@ typedef struct _BM_PD_SAMPLE_V3 {
     uint32_t usb_temp_raw, moisture_raw, rechecks;
 } BM_PD_SAMPLE_V3;
 void bm_pd_sample_v3(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V3 *out);
+
+enum {
+    BM_PD_IDLE, BM_PD_PENDING, BM_PD_SENT, BM_PD_ACKED, BM_PD_RECOVERED,
+    BM_PD_REJECTED, BM_PD_UNCONFIRMED, BM_PD_SKIPPED
+};
+typedef struct _BM_PD_SAMPLE_V4 {
+    BM_PD_SAMPLE_V3 v3;
+    uint32_t charge_status, failed_cmd, error_status;
+    uint32_t recovery, attempts, target_mv;
+} BM_PD_SAMPLE_V4;
+void bm_pd_sample_v4(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V4 *out);
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 

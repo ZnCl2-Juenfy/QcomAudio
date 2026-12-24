@@ -105,6 +105,8 @@ typedef struct MockEnv {
     uint8_t  fg_challenge[2][32];
     uint32_t pdo2;
     uint32_t pdo2_read_count;
+    int reject_uor, drop_uor, reject_auto, drop_auto, fail_get_error;
+    int error_reads, auto_power_count;
     uint32_t svid;
     uint32_t svid_read_count;
     uint64_t first_svid_read_ms;
@@ -607,14 +609,31 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 m->drop_source_write_resp = 0;
                 return 0;
             }
+        } else if (cmd_id == UCSI_CMD_GET_ERROR_STATUS) {
+            assert(ctrl == 0x13ULL);
+            m->error_reads++;
+            m->awaiting_ack = 1;
+            wr_le16(m->msg_in, m->reject_uor ? 0x0200U : 0x0800U);
+            m->cci = UCSI_CCI_COMMAND_COMPLETE | (m->fail_get_error ? UCSI_CCI_ERROR : (2U << 8));
+        } else if (cmd_id == UCSI_CMD_SET_POWER_LEVEL) {
+            assert(ctrl == 0x00010014ULL);
+            m->auto_power_count++;
+            m->awaiting_ack = 1;
+            m->cci = UCSI_CCI_COMMAND_COMPLETE;
+            if (m->reject_auto == 1) m->cci |= UCSI_CCI_ERROR;
+            if (m->reject_auto == 2) m->cci |= UCSI_CCI_NOT_SUPPORTED;
+            if (m->drop_auto) return 0;
         } else if (cmd_id == UCSI_CMD_SET_UOR) {
             assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
             m->set_uor_count++;
             m->set_uor_time_ms = m->now_ms;
             /* Partner switches from DFP (1) to UFP (2) */
-            m->conn_status = (m->conn_status & ~(7U << 29)) | ((uint32_t)UCSI_PARTNER_UFP << 29);
+            if (!m->reject_uor && !m->drop_uor)
+                m->conn_status = (m->conn_status & ~(7U << 29)) | ((uint32_t)UCSI_PARTNER_UFP << 29);
             m->awaiting_ack = 1;
             m->cci = UCSI_CCI_COMMAND_COMPLETE;
+            if (m->reject_uor) m->cci |= UCSI_CCI_ERROR;
+            if (m->drop_uor) return 0;
         } else {
             m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
         }
@@ -1871,7 +1890,105 @@ static void test_late_xiaomi_pdo2(void) {
     }
 }
 
+static void setup_sheng_fixed_pd(MockEnv *m) {
+    m->version = 0x0110U;
+    m->local_pd = 0x0300U;
+    m->zero_features = 1;
+    m->fg_auth[0] = m->fg_auth[1] = m->usb_online = 1U;
+    m->usb_adap_type = m->real_type = m->usb_real_type = WINSHENG_USB_TYPE_PD;
+    m->usb_type = WINSHENG_USB_TYPE_SDP;
+    m->conn_status = 0x200b0000U;
+    m->pdo_count = 4;
+    m->pdos[0] = 0x0a01912cU;
+    m->pdos[1] = m->pdo2 = 0x0002d12cU;
+    m->pdos[2] = 0x0004b12cU;
+    m->pdos[3] = 0x00064145U;
+    m->rdo = 0x230320c8U;
+    m->sink_count = 1;
+    m->sink_pdos[0] = 0x2601912cU;
+    m->usb_ulim_ua = 1500000U;
+    m->usb_volt_override_uv = 4938000U;
+    m->usb_volt_max_uv = 5000000U;
+    m->usb_curr_override_ua = 1397000U;
+}
+
+static void test_sheng_role_recovery(void) {
+    for (int i = 0; i < 3; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        setup_sheng_fixed_pd(&m);
+        m.pdos[3] = 0xc0dc213cU; /* PPS, SVID may require host role */
+        m.reject_uor = i != 1;
+        m.drop_uor = i == 1;
+        m.fail_get_error = i == 2;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 45000ULL, NULL);
+        assert(m.set_uor_count == 1 && cli.ucsi_data_host_error && !cli.ucsi_cmd_had_error);
+        assert(m.error_reads == m.reject_uor && cli.pd_rechecks == 2U);
+        assert(cli.ucsi_error_status == (i ? UINT32_MAX : 0x0200U));
+        assert(!m.auto_power_count && !m.icl_write_count && !m.vdm_write_count);
+        assert(!m.awaiting_ack && !m.strict_ack_violation && cli.ucsi_step == UCSI_STEP_READY);
+    }
+}
+
+static void test_sheng_default_sink_power(void) {
+    for (int i = 0; i < 13; ++i) {
+        MockEnv m = {0};
+        BM_CLIENT cli;
+        BM_IO_OPS ops;
+        WINSHENG_BATTMGR_SNAPSHOT snap = {0};
+        BM_PD_SAMPLE_V4 report;
+        setup_sheng_fixed_pd(&m);
+        if (i == 2 || i == 3) m.reject_auto = i - 1;
+        if (i == 4) m.drop_auto = 1;
+        if (i == 5) m.conn_status |= 1U << 21;
+        if (i == 6) m.usb_moisture = 1U;
+        if (i == 7) m.usb_volt_override_uv = 9000000U;
+        if (i == 8) m.pdos[0] |= 1U << 26;
+        if (i == 9) m.conn_status |= 1U << 20;
+        if (i == 10) m.usb_moisture = UINT32_MAX;
+        if (i == 11) m.input_suspend = 1U;
+        if (i == 12) m.rdo = 0x130320c8U;
+        init_ops(&ops, &m);
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 6000ULL, NULL);
+        assert(!m.auto_power_count && !m.set_uor_count);
+        pump_reactor(&cli, &m, &snap, 22000ULL, NULL);
+        bm_pd_sample_v4(&cli, m.now_ms, &report);
+        assert(sizeof(report) == 208U);
+        assert(report.attempts == (i < 5) && m.auto_power_count == (i < 5));
+        assert(!m.set_uor_count && !m.vdm_write_count && !m.icl_write_count);
+        if (i < 5) {
+            assert(report.charge_status == 0x3fU && report.target_mv == 9000U);
+            assert(report.v3.rechecks == 2 && report.v3.v2.v1.mv == 4938U);
+            if (i < 2) assert(report.recovery == BM_PD_ACKED);
+            if (i == 2 || i == 3) assert(report.recovery == BM_PD_REJECTED && report.failed_cmd == 0x14U);
+            assert(report.error_status == (i == 2 ? 0x0800U : UINT32_MAX));
+        }
+        if (i == 1) m.usb_volt_override_uv = 8975000U;
+        pump_reactor(&cli, &m, &snap, 65000ULL, NULL);
+        assert(m.auto_power_count == (i < 5) && !m.awaiting_ack && !m.strict_ack_violation);
+        if (i == 0 || i == 4) assert(cli.pd_recovery == BM_PD_UNCONFIRMED);
+        if (i == 1) assert(cli.pd_recovery == BM_PD_RECOVERED);
+        assert(m.error_reads == (i == 2) && !cli.ucsi_cmd_had_error);
+        m.conn_status = UCSI_CONSTAT_CHANGE_CONNECT;
+        m.pending_conn_change = 1;
+        m.usb_online = 0U;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 100ULL, NULL);
+        assert(!cli.pd_attempts && !cli.pd_target_mv && !cli.ucsi_last_failed_cmd);
+        assert(cli.ucsi_charge_status == UINT32_MAX && cli.pd_recovery == BM_PD_IDLE);
+    }
+}
+
 int main(void) {
+    test_sheng_role_recovery();
+    test_sheng_default_sink_power();
     test_pd_power_role_reversal();
     test_interrupted_legacy_settle();
     test_pd_contract_changed_during_ack();
@@ -1891,6 +2008,6 @@ int main(void) {
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
     test_power_poll_caps_and_adaptive_pump_timer();
-    printf("PASS: test_battmgr_ucsi_host (19 suites including PD discovery, recovery and ICL retry)\n");
+    printf("PASS: test_battmgr_ucsi_host (21 suites including PD discovery, recovery and ICL retry)\n");
     return 0;
 }

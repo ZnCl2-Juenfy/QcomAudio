@@ -586,6 +586,15 @@ static void bm_reset_pd_lists(BM_CLIENT *cli) {
     cli->pd_fresh = cli->pd_refresh_mask = 0U;
 }
 
+static void bm_reset_pd_session(BM_CLIENT *cli) {
+    cli->ucsi_last_failed_cmd = 0U;
+    cli->ucsi_error_status = cli->ucsi_charge_status = UINT32_MAX;
+    cli->ucsi_read_error_pending = 0U;
+    cli->pd_recovery = BM_PD_IDLE;
+    cli->pd_attempts = cli->pd_post_status = 0U;
+    cli->pd_confirmed_rdo = cli->pd_target_mv = 0U;
+}
+
 void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli) return;
     cli->started              = 1;
@@ -600,6 +609,7 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->late_pdo2_pending = cli->late_pdo2_used = 0U;
     cli->pd_rechecks = cli->pd_recheck_pending = 0U;
     cli->pd_mismatch_since_ms = 0ULL;
+    bm_reset_pd_session(cli);
     bm_reset_pd_lists(cli);
     cli->ucsi_connected = 0U;
     cli->ucsi_rdo = 0U;
@@ -764,15 +774,17 @@ static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
     cli->ucsi_cur_needs_ack_cc = needs_ack_cc;
     cli->ucsi_poll_count       = 0U;
     cli->ucsi_cmd_had_error    = 0;
+    cli->ucsi_pdo_sync_tries   = 0U;
     if (bm_ucsi_is_pdo_step(step)) {
         cli->ucsi_pdo_query_failed &= (uint8_t)~(1U << (step == UCSI_STEP_GET_SINK_PDOS ? 1 : 0));
         cli->ucsi_pdo_cmd_cci = 0U;
-        cli->ucsi_pdo_sync_tries = 0U;
     }
     cli->ucsi_next_poll_ms     = now_ms;
     if (bm_ucsi_send_write(cli, cmd, now_ms) == 0) {
         cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
     } else {
+        if (step == UCSI_STEP_SET_UOR) cli->ucsi_data_host_error = 1;
+        if (step == UCSI_STEP_AUTO_POWER) cli->pd_recovery = BM_PD_UNCONFIRMED;
         bm_ucsi_fail_pdos(cli);
         if (bm_ucsi_is_pdo_step(step)) bm_ucsi_schedule_pdo_retry(cli, step, now_ms);
         cli->ucsi_cmd_had_error = 0;
@@ -850,9 +862,15 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
         }
     }
     if (gen_bumped || !connected || power_dir || prev_dir != power_dir) {
+        bm_reset_pd_session(cli);
         cli->late_pdo2_pending = cli->late_pdo2_used = 0U;
         cli->pd_recheck_pending = cli->pd_rechecks = 0U;
         cli->pd_mismatch_since_ms = 0ULL;
+    }
+    cli->ucsi_charge_status = pd_sink && length >= 9U ? msg_in[8] : UINT32_MAX;
+    if (!pd_sink || prev_rdo != cli->ucsi_rdo || change_bits) {
+        cli->pd_confirmed_rdo = 0U;
+        if (cli->pd_recovery == BM_PD_PENDING) cli->pd_recovery = BM_PD_IDLE;
     }
     if (prev_op != opmode || prev_rdo != cli->ucsi_rdo || change_bits) {
         cli->pd_recheck_pending = 0U;
@@ -966,6 +984,16 @@ void bm_pd_sample_v3(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V3 *out)
     if (cli->pd_fresh & BM_PD_MOISTURE_FRESH) out->moisture_raw = cli->usb_moisture_sts;
 }
 
+void bm_pd_sample_v4(const BM_CLIENT *cli, uint64_t stamp, BM_PD_SAMPLE_V4 *out) {
+    bm_pd_sample_v3(cli, stamp, &out->v3);
+    out->charge_status = cli->ucsi_charge_status;
+    out->failed_cmd = cli->ucsi_last_failed_cmd;
+    out->error_status = cli->ucsi_error_status;
+    out->recovery = cli->pd_recovery;
+    out->attempts = cli->pd_attempts;
+    out->target_mv = cli->pd_target_mv;
+}
+
 static void bm_ucsi_read_pdos(BM_CLIENT *cli, const uint8_t *mi) {
     int sink = cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS;
     uint32_t *list = sink ? cli->ucsi_sink_pdos : cli->ucsi_partner_pdos;
@@ -1035,18 +1063,46 @@ static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_init_conn_idx, mi, now_ms);
     } else if (cli->ucsi_step == UCSI_STEP_CONN_STATUS) {
         bm_ucsi_apply_conn_status(cli, cli->ucsi_active_conn, mi, now_ms);
+        if (cli->ucsi_active_conn == 1U && UCSI_CCI_LENGTH(cli->ucsi_last_cci) >= 8U) {
+            if (cli->pd_rechecks && cli->ucsi_rdo && !(cli->ucsi_last_conn_stat & 0xffffU))
+                cli->pd_confirmed_rdo = cli->ucsi_rdo;
+            if (cli->pd_recovery == BM_PD_ACKED) {
+                cli->pd_post_status = 2U;
+                bm_reactor_request_refresh(cli, 1);
+            }
+        }
+    } else if (cli->ucsi_step == UCSI_STEP_READ_ERROR) {
+        if (UCSI_CCI_LENGTH(cli->ucsi_last_cci) >= 2U) cli->ucsi_error_status = bm_rd_le16(mi);
     } else if (cli->ucsi_step == UCSI_STEP_GET_PDOS || cli->ucsi_step == UCSI_STEP_GET_SINK_PDOS) {
         memcpy(cli->ucsi_pdo_page, mi, sizeof(cli->ucsi_pdo_page));
     }
 }
 
-static void bm_ucsi_finish_pdo_error(BM_CLIENT *cli, int synchronized, uint64_t now_ms) {
+static int bm_ucsi_optional_control(BM_UCSI_STEP step) {
+    return step == UCSI_STEP_SET_UOR || step == UCSI_STEP_AUTO_POWER || step == UCSI_STEP_READ_ERROR;
+}
+
+static void bm_ucsi_finish_optional_error(BM_CLIENT *cli, int synchronized, uint64_t now_ms) {
     /* GLink write/ACK responses can be lost even if the PPM acted on them.
      * Read CCI before sending any subsequent command, including the other direction. */
     if (!synchronized && cli->ucsi_pdo_sync_tries < BM_UCSI_PDO_RETRY_MAX) {
         cli->ucsi_pdo_sync_tries++;
         cli->ucsi_next_poll_ms = now_ms + BM_UCSI_POLL_INTERVAL_MS;
         cli->ucsi_sub = UCSI_SUB_POLL_PDO_SYNC;
+        return;
+    }
+    if (bm_ucsi_optional_control(cli->ucsi_step)) {
+        cli->ucsi_sub = UCSI_SUB_NONE;
+        cli->ucsi_step = UCSI_STEP_READY;
+        cli->ucsi_cmd_had_error = !synchronized;
+        cli->pd_sample_dirty = 1U;
+        /* MiCode ucsi_read_error: ACK the failed command, fetch the
+         * error before any unrelated command, then ACK that read. */
+        if (synchronized && cli->ucsi_read_error_pending) {
+            cli->ucsi_read_error_pending = 0U;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_READ_ERROR, UCSI_CMD_GET_ERROR_STATUS,
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        }
         return;
     }
     bm_ucsi_fail_pdos(cli);
@@ -1167,23 +1223,34 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
     case UCSI_STEP_GET_SINK_PDOS:
         cli->pd_sample_dirty = 1U;
         if (cli->ucsi_cmd_had_error) {
-            bm_ucsi_finish_pdo_error(cli, acked, now_ms);
+            bm_ucsi_finish_optional_error(cli, acked, now_ms);
             return;
         }
         bm_ucsi_read_pdos(cli, cli->ucsi_pdo_page);
         cli->ucsi_step = UCSI_STEP_READY;
         return;
 
+    case UCSI_STEP_READ_ERROR:
+    case UCSI_STEP_AUTO_POWER:
+        cli->pd_sample_dirty = 1U;
+        if (cli->ucsi_cmd_had_error) {
+            if (done_step == UCSI_STEP_AUTO_POWER && cli->pd_recovery == BM_PD_SENT)
+                cli->pd_recovery = BM_PD_UNCONFIRMED;
+            bm_ucsi_finish_optional_error(cli, acked, now_ms);
+            return;
+        }
+        if (done_step == UCSI_STEP_AUTO_POWER) {
+            cli->pd_recovery = BM_PD_ACKED;
+            cli->pd_post_status = 1U;
+            cli->pd_verify_deadline_ms = now_ms + 20000ULL;
+        }
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+
     case UCSI_STEP_SET_UOR:
         if (cli->ucsi_cmd_had_error) {
             cli->ucsi_data_host_error = 1;
-            char msg[112];
-            bm_snprintf(msg, sizeof(msg) - 1U,
-                        "[UCSI] SET_UOR(DFP) error cci=0x%08x\r\n",
-                        (unsigned)cli->ucsi_last_cci);
-            msg[sizeof(msg) - 1U] = 0;
-            bm_log(cli, msg);
-            cli->ucsi_step = UCSI_STEP_READY;
+            bm_ucsi_finish_optional_error(cli, acked, now_ms);
         } else {
             bm_log(cli, "[UCSI] SET_UOR(DFP) OK -> polling connector status\r\n");
             cli->ucsi_active_conn = 1U;
@@ -1289,7 +1356,7 @@ static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t le
 
     if (cli->ucsi_sub == UCSI_SUB_POLL_PDO_SYNC) {
         if (cci & UCSI_CCI_BUSY) {
-            bm_ucsi_finish_pdo_error(cli, 0, now_ms);
+            bm_ucsi_finish_optional_error(cli, 0, now_ms);
             return;
         }
         uint32_t conn = UCSI_CCI_CONNECTOR(cci);
@@ -1299,10 +1366,10 @@ static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t le
             if (bm_ucsi_send_write(cli, UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE, now_ms) == 0) {
                 cli->ucsi_sub = UCSI_SUB_WAIT_ACK_WRITE;
             } else {
-                bm_ucsi_finish_pdo_error(cli, 0, now_ms);
+                bm_ucsi_finish_optional_error(cli, 0, now_ms);
             }
         } else {
-            bm_ucsi_finish_pdo_error(cli, 1, now_ms);
+            bm_ucsi_finish_optional_error(cli, 1, now_ms);
         }
         return;
     }
@@ -1330,6 +1397,15 @@ static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t le
             }
             if ((cci & (UCSI_CCI_ERROR | UCSI_CCI_NOT_SUPPORTED)) != 0U) {
                 cli->ucsi_cmd_had_error = 1;
+                if (cli->ucsi_step == UCSI_STEP_SET_UOR || cli->ucsi_step == UCSI_STEP_AUTO_POWER) {
+                    cli->ucsi_last_failed_cmd = (uint32_t)(cli->ucsi_cur_cmd & 0xffU);
+                    cli->ucsi_error_status = UINT32_MAX;
+                    cli->ucsi_read_error_pending = !(cci & UCSI_CCI_NOT_SUPPORTED);
+                    if (cli->ucsi_step == UCSI_STEP_AUTO_POWER) {
+                        cli->pd_recovery = BM_PD_REJECTED;
+                        if (cci & UCSI_CCI_NOT_SUPPORTED) cli->pd_auto_unsupported = 1U;
+                    }
+                }
                 /* A rejected continuation ends this list, but the first page
                  * remains supported when the next cable is attached. */
                 if (cli->ucsi_step == UCSI_STEP_GET_PDOS && (cci & UCSI_CCI_NOT_SUPPORTED) &&
@@ -1457,6 +1533,47 @@ static void bm_ucsi_on_write_resp(BM_CLIENT *cli, uint32_t rc, uint64_t now_ms) 
     }
 }
 
+static int bm_fixed_source(const BM_CLIENT *cli) {
+    if (!cli->ucsi_source_complete || cli->ucsi_partner_pdo_count < 2U) return 0;
+    for (unsigned i = 0; i < cli->ucsi_partner_pdo_count; ++i)
+        if ((cli->ucsi_partner_pdos[i] >> 30) != 0U) return 0;
+    return 1;
+}
+
+static uint32_t bm_fixed_request_mv(const BM_CLIENT *cli) {
+    uint32_t pos = cli->ucsi_rdo >> 28;
+    if (!cli->ucsi_source_complete || !pos || pos > cli->ucsi_partner_pdo_count) return 0U;
+    uint32_t pdo = cli->ucsi_partner_pdos[pos - 1U];
+    uint32_t ma = (cli->ucsi_rdo >> 10) & 1023U;
+    if (pdo >> 30 || !ma || ma > (pdo & 1023U)) return 0U;
+    return ((pdo >> 10) & 1023U) * 50U;
+}
+
+static int bm_can_request_auto_power(const BM_CLIENT *cli, uint64_t now_ms) {
+    const WINSHENG_BATTMGR_SNAPSHOT *s = &cli->work_snap;
+    const uint32_t fresh = 1U | 2U | 4U | 16U | BM_PD_USB_REAL_FRESH | BM_PD_MOISTURE_FRESH;
+    /* sheng's 1.1 PPM leaves the feature map empty even for working
+     * GET_PDOS. Try its optional default sink policy once, with no port
+     * reset, power-role swap, voltage, or explicit current override. */
+    return cli->ucsi_version == 0x0110U && cli->ucsi_local_pd_version >= 0x0200U &&
+           !cli->pd_auto_unsupported && !cli->pd_attempts && now_ms >= cli->pd_power_retry_after_ms &&
+           cli->ucsi_ready && cli->ucsi_connected && !cli->ucsi_power_dir &&
+           cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD && !cli->ucsi_partner_flags &&
+           cli->ucsi_partner_type == UCSI_PARTNER_DFP && bm_fixed_source(cli) &&
+           !(cli->ucsi_partner_pdos[0] & (1U << 26)) && !cli->ucsi_cmd_had_error &&
+           !cli->ucsi_ind_pending && !cli->ucsi_pending_conn_change && !cli->refresh_active &&
+           cli->pd_confirmed_rdo == cli->ucsi_rdo && cli->pd_target_mv == bm_fixed_request_mv(cli) &&
+           cli->pd_target_mv >= 9000U && cli->pd_target_mv <= 20000U &&
+           (cli->pd_fresh & fresh) == fresh && !cli->ac_zero_streak && s->UsbOnline &&
+           s->UsbVoltageMv >= 4500U && s->UsbVoltageMv <= 5500U &&
+           s->RealType == WINSHENG_USB_TYPE_PD && s->UsbAdapType == WINSHENG_USB_TYPE_PD &&
+           cli->usb_real_type == WINSHENG_USB_TYPE_PD && !cli->usb_moisture_sts &&
+           !cli->input_suspend && !cli->ovp_recover_stage && !cli->charge_bypass_needs_clear &&
+           cli->charge_bypass_wanted < 0 && !cli->smart_chg_active && cli->smart_chg_wanted < 0 &&
+           !s->PdVerified && !s->FastchgMode && s->AdapterSvid != XM_MIPPS_SVID &&
+           cli->auth_state == AUTH_ST_IDLE && cli->auth_done_for_gen == cli->attach_gen;
+}
+
 static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->ucsi_step == UCSI_STEP_IDLE || cli->ucsi_step == UCSI_STEP_FAILED) {
         return;
@@ -1469,7 +1586,10 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
             cli->ucsi_inflight_op = 0;
             cli->ucsi_cmd_had_error = 1;
             if (cli->ucsi_ready && bm_ucsi_is_pdo_step(timed_out_step)) {
-                bm_ucsi_finish_pdo_error(cli, 0, now_ms);
+                bm_ucsi_finish_optional_error(cli, 0, now_ms);
+            } else if (cli->ucsi_ready && bm_ucsi_optional_control(timed_out_step)) {
+                cli->ucsi_sub = UCSI_SUB_NONE;
+                bm_ucsi_on_step_done(cli, now_ms);
             } else if (cli->ucsi_ready) {
                 cli->ucsi_step = UCSI_STEP_READY;
                 cli->ucsi_sub  = UCSI_SUB_NONE;
@@ -1561,7 +1681,8 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
         }
 
         /* Priority 3: MiPPS requested USB Host / DFP data role swap */
-        if (cli->ucsi_data_host_requested && !cli->ucsi_data_host_sent && !cli->ucsi_data_host_error) {
+        if (cli->ucsi_data_host_requested && !cli->ucsi_data_host_sent && !cli->ucsi_data_host_error &&
+            !cli->ucsi_cmd_had_error) {
             if (cli->ucsi_connected && !cli->ucsi_power_dir &&
                 cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
                 cli->ucsi_partner_type == UCSI_PARTNER_DFP) {
@@ -1591,6 +1712,27 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
                 cli->pd_sample_dirty = 1U;
             }
             return;
+        }
+        if (cli->ucsi_step == UCSI_STEP_READY && cli->pd_post_status == 1U) {
+            cli->pd_post_status = 0U;
+            cli->ucsi_active_conn = 1U;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CONN_STATUS, UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+            return;
+        }
+        if (cli->ucsi_step == UCSI_STEP_READY && cli->pd_recovery == BM_PD_PENDING) {
+            cli->pd_sample_dirty = 1U;
+            if (bm_can_request_auto_power(cli, now_ms)) {
+                cli->pd_attempts++;
+                cli->pd_recovery = BM_PD_SENT;
+                cli->pd_power_retry_after_ms = now_ms + 60000ULL;
+                bm_ucsi_begin_cmd(cli, UCSI_STEP_AUTO_POWER, UCSI_SINK_AUTO_POWER(1U),
+                                  UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+                return;
+            }
+            cli->pd_recovery = BM_PD_SKIPPED;
         }
         if (cli->ucsi_step == UCSI_STEP_READY && cli->pd_recheck_pending) {
             cli->pd_recheck_pending = 0U;
@@ -2021,6 +2163,23 @@ static void bm_check_pd_status(BM_CLIENT *cli, uint64_t now_ms) {
     uint32_t mask = cli->pd_fresh;
     uint32_t type = (mask & 16U) && s->RealType ? s->RealType : (mask & 2U) ? s->UsbAdapType : 0U;
     int mismatch = 0;
+    if (cli->pd_recovery == BM_PD_ACKED) {
+        uint32_t mv = bm_fixed_request_mv(cli);
+        if (cli->pd_post_status == 2U && !cli->ucsi_cmd_had_error && !cli->ucsi_ind_pending &&
+            !cli->ucsi_pending_conn_change && (mask & 5U) == 5U && s->UsbOnline &&
+            !cli->ac_zero_streak && mv >= cli->pd_target_mv &&
+            s->UsbVoltageMv >= mv - mv / 20U && s->UsbVoltageMv <= mv + mv / 20U)
+            cli->pd_recovery = BM_PD_RECOVERED;
+        else if (now_ms >= cli->pd_verify_deadline_ms)
+            cli->pd_recovery = BM_PD_UNCONFIRMED;
+    }
+    if (cli->pd_rechecks == BM_PD_RECHECK_MAX && cli->pd_recovery == BM_PD_IDLE &&
+        cli->ucsi_step == UCSI_STEP_READY && cli->pd_confirmed_rdo && (mask & 5U) == 5U &&
+        s->UsbOnline && s->UsbVoltageMv >= 4500U && s->UsbVoltageMv <= 5500U &&
+        bm_fixed_request_mv(cli) >= 9000U) {
+        cli->pd_target_mv = bm_fixed_request_mv(cli);
+        cli->pd_recovery = bm_can_request_auto_power(cli, now_ms) ? BM_PD_PENDING : BM_PD_SKIPPED;
+    }
     if (cli->ucsi_ready && cli->ucsi_connected && !cli->ucsi_power_dir &&
         (mask & 1U) && s->UsbOnline && !cli->ac_zero_streak && !cli->ucsi_cmd_had_error &&
         !cli->ucsi_ind_pending && !cli->ucsi_pending_conn_change && cli->pd_rechecks < BM_PD_RECHECK_MAX) {
@@ -2780,6 +2939,10 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
         return;
 
     case AUTH_ST_SET_PD_VERIFIED: {
+        if (!ok) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "PD verified write error");
+            return;
+        }
         char msg[160];
         bm_snprintf(msg, sizeof(msg) - 1U,
                     "[MIPPS] done seed=%u aid=%08x pd_auth=%d rev=%d pdo2=%08x svid=%04x\r\n",
@@ -2925,7 +3088,21 @@ static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     }
 
     if (cli->auth_state == AUTH_ST_REQ_HOST_ROLE) {
-        if (cli->ucsi_ready && cli->ucsi_connected &&
+        if (cli->ucsi_ready && now_ms < cli->auth_deadline_ms &&
+            (cli->ucsi_pdos_pending || cli->ucsi_step == UCSI_STEP_GET_PDOS ||
+             (cli->ucsi_pdo_query_failed & 1U))) {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, now_ms + 50ULL);
+            return 0;
+        }
+        /* A standard high-voltage PDO echoed by the Xiaomi service is
+         * insufficient reason to switch the USB data role. Preserve
+         * discovery for PPS and Xiaomi's second 5 V PDO. */
+        if (bm_fixed_source(cli) && cli->last_mipps_pdo2 == cli->ucsi_partner_pdos[1] &&
+            ((cli->last_mipps_pdo2 >> 10) & 1023U) > 100U && !cli->late_pdo2_used &&
+            cli->work_snap.AdapterSvid != XM_MIPPS_SVID) {
+            cli->auth_state = AUTH_ST_CHECK_SVID;
+            cli->auth_next_ms = now_ms;
+        } else if (cli->ucsi_ready && cli->ucsi_connected &&
             cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
             cli->ucsi_partner_type == UCSI_PARTNER_DFP) {
             cli->ucsi_data_host_requested = 1;
@@ -3416,7 +3593,7 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         bm_refresh_advance_index(cli);
         if (cli->refresh_idx >= BM_REFRESH_ITEM_COUNT) {
             bm_refresh_finish(cli, snap, now_ms, display_off, out_snap_updated);
-            if (cli->pd_recheck_pending) wait_ms = 0U;
+            if (cli->pd_recheck_pending || cli->pd_recovery == BM_PD_PENDING) wait_ms = 0U;
         }
     }
 
